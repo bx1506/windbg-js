@@ -1,11 +1,11 @@
-# AGENTS.md — WinDbg JavaScript
+# AGENTS.md — скрипты для WinDbg
 
 Правила и накопленные знания по JS-скриптам для WinDbg/cdb.
 
 ## Файлы
 
-- Скрипты: `windbg\js\`.
-- Основной скрипт: `walk.js` — команды `list` и `tree`.
+- Скрипты: `js\`.
+- `walk.js` — обход `std::list` и `std::map`, команды `list` и `tree`.
 - Комментарии в коде — на русском.
 - Не коммить без явного указания пользователя.
 
@@ -48,7 +48,7 @@ Fallback — hex-строка (`Int64.toString(16)`), точность сохр�
 ## Загрузка и вызов
 
 ```text
-.scriptload <репозиторий>\windbg\js\walk.js
+.scriptload <репозиторий>\js\walk.js
 dx @$scriptContents.cmd("list 0x015306c8")
 ```
 

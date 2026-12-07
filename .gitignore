@@ -2,12 +2,8 @@
 .mcp.json
 opencode.json
 
-# Резервная копия старой истории
-.git.old/
-
 # Сборка
 build/
-build_sig/
 out/
 bin/
 *.obj

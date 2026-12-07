@@ -2,7 +2,7 @@
 
 // Обход связного списка с произвольного узла.
 //
-//   .scriptload <путь>\windbg\js\walk.js
+//   .scriptload <путь>\js\walk.js
 //   dx @$scriptContents.cmd("list 015306c8")
 //   dx @$scriptContents.cmd("list 015306c8 -v")
 //   dx @$scriptContents.cmd("list 015306c8 0")
