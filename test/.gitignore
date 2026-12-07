@@ -1,0 +1,31 @@
+# Build output
+build/
+build_sig/
+out/
+bin/
+
+# MSVC / linker artifacts
+*.obj
+*.o
+*.exe
+*.pdb
+*.ilk
+*.lib
+*.exp
+*.idb
+*.ipdb
+*.iobj
+
+# Crash dumps
+*.dmp
+*.mdmp
+
+# CMake
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+
+# VS Code / IDE
+.vs/
+*.user
