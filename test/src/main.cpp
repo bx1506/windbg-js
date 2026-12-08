@@ -10,16 +10,9 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #pragma comment(lib, "dbghelp.lib")
-
-// Глобальные переменные с C-именем: в дампе их можно посмотреть напрямую,
-// без поиска по памяти, например: x test!g_tree_root_node
-extern "C" {
-void* g_list_first_node = nullptr;
-void* g_list_first_value = nullptr;
-void* g_tree_root_node = nullptr;
-}
 
 namespace {
 
@@ -30,28 +23,9 @@ using tree = std::map<std::uint32_t, wide_string_ptr>;
 constexpr std::uint32_t kElementCount = 16;
 constexpr std::uint32_t kSignatureBase = 0xFEDCBA00u;
 
-// Зеркало служебной части узла MSVC std::_Tree_node.
-// Нужно только для чтения _Parent и _Isnil при поиске корня дерева.
-struct tree_node_header {
-    void* left;
-    void* parent;
-    void* right;
-    char color;
-    char isnil;
-};
-
-// Смещение поля _Myval внутри _Tree_node: три указателя, два char,
-// затем выравнивание до alignof(value_type).
-constexpr std::size_t align_up(std::size_t value, std::size_t alignment) {
-    return (value + alignment - 1) & ~(alignment - 1);
-}
-
-constexpr std::size_t kTreeNodeValueOffset =
-    align_up(sizeof(void*) * 3 + 2, alignof(tree::value_type));
-
-// Смещение _Myval в std::_List_node: _Next, _Prev, затем значение.
-constexpr std::size_t kListNodeValueOffset =
-    align_up(sizeof(void*) * 2, alignof(std::uint32_t));
+// Дополнительные кучи: PEB.ProcessHeaps стартует с массива на 16 элементов,
+// поэтому список из 20 куч заставляет ntdll его переаллоцировать.
+constexpr std::size_t kExtraHeapCount = 20;
 
 std::wstring architecture_name() {
 #if defined(_M_X64)
@@ -65,8 +39,50 @@ std::wstring architecture_name() {
 #endif
 }
 
+// Локальная копия RTL_OSVERSIONINFOW: не тянет winternl.h и его конфликты.
+struct os_version_info {
+    ULONG size;
+    ULONG major;
+    ULONG minor;
+    ULONG build;
+    ULONG platform_id;
+    WCHAR csd_version[128];
+};
+
+// RtlGetVersion возвращает настоящую версию ОС, в отличие от GetVersionEx,
+// которая врёт без манифеста совместимости.
+os_version_info os_version() {
+    using rtl_get_version_fn = LONG(WINAPI*)(os_version_info*);
+
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (ntdll == nullptr) {
+        throw std::runtime_error("GetModuleHandleW(ntdll) failed");
+    }
+
+    const auto rtl_get_version = reinterpret_cast<rtl_get_version_fn>(
+        GetProcAddress(ntdll, "RtlGetVersion"));
+    if (rtl_get_version == nullptr) {
+        throw std::runtime_error("GetProcAddress(RtlGetVersion) failed");
+    }
+
+    os_version_info info{};
+    info.size = sizeof(info);
+
+    if (rtl_get_version(&info) != 0) {
+        throw std::runtime_error("RtlGetVersion failed");
+    }
+
+    return info;
+}
+
 std::wstring make_dump_file_name() {
+    const os_version_info version = os_version();
+
+    // test-<архитектура>-<major>.<minor>.<build>-<PID>.dmp
     return L"test-" + architecture_name() + L"-" +
+           std::to_wstring(version.major) + L"." +
+           std::to_wstring(version.minor) + L"." +
+           std::to_wstring(version.build) + L"-" +
            std::to_wstring(GetCurrentProcessId()) + L".dmp";
 }
 
@@ -103,26 +119,74 @@ void write_minidump(const std::filesystem::path& path) {
     }
 }
 
-// Возвращает указатель на корневой узел std::map.
-// Начинаем с самого левого элемента (begin) и поднимаемся по _Parent,
-// пока родитель не станет головным узлом (_Isnil != 0).
-void* find_tree_root(tree& values) {
-    if (values.empty()) {
-        return nullptr;
+// Наполняет кучу блоками разных размеров, чтобы появились сегменты
+// и задействовались разные пути выделения.
+void fill_heap(HANDLE heap) {
+    if (heap == nullptr) {
+        throw std::invalid_argument("fill_heap: null heap");
     }
 
-    auto* node = reinterpret_cast<tree_node_header*>(
-        reinterpret_cast<char*>(&*values.begin()) - kTreeNodeValueOffset);
+    std::vector<void*> blocks;
 
-    for (;;) {
-        auto* parent = reinterpret_cast<tree_node_header*>(node->parent);
-        if (parent == nullptr || parent->isnil != 0) {
-            break;
+    for (std::uint32_t i = 0; i < kElementCount; ++i) {
+        void* block = HeapAlloc(heap, 0, 0x40 + i * 0x30);
+        if (block == nullptr) {
+            throw std::runtime_error("HeapAlloc failed, error " +
+                                     std::to_string(GetLastError()));
         }
-        node = parent;
+        blocks.push_back(block);
     }
 
-    return node;
+    // Крупный блок: уходит в отдельный сегмент, а не в бакеты LFH.
+    void* large = HeapAlloc(heap, 0, 0x40000);
+    if (large == nullptr) {
+        throw std::runtime_error("HeapAlloc(large) failed, error " +
+                                 std::to_string(GetLastError()));
+    }
+    blocks.push_back(large);
+
+    for (void* block : blocks) {
+        HeapFree(heap, 0, block);
+    }
+}
+
+// Создаёт дополнительную кучу и наполняет её.
+HANDLE create_heap(DWORD flags, SIZE_T reserve, SIZE_T commit) {
+    const HANDLE heap = HeapCreate(flags, reserve, commit);
+    if (heap == nullptr) {
+        throw std::runtime_error("HeapCreate failed, error " +
+                                 std::to_string(GetLastError()));
+    }
+
+    fill_heap(heap);
+    return heap;
+}
+
+// Куча с принудительно включённой низкой фрагментацией (LFH).
+HANDLE create_lfh_heap() {
+    const HANDLE heap = create_heap(0, 0, 0);
+    ULONG compatibility = 2; // 2 = включить LFH
+
+    if (!HeapSetInformation(heap, HeapCompatibilityInformation,
+                            &compatibility, sizeof(compatibility))) {
+        const DWORD error = GetLastError();
+        HeapDestroy(heap);
+        throw std::runtime_error("HeapSetInformation(LFH) failed, error " +
+                                 std::to_string(error));
+    }
+
+    return heap;
+}
+
+std::wstring describe_heap(HANDLE heap) {
+    if (heap == nullptr) {
+        return L"<null>";
+    }
+
+    const std::uintptr_t value = reinterpret_cast<std::uintptr_t>(heap);
+    WCHAR buffer[32];
+    swprintf_s(buffer, L"0x%llx", static_cast<unsigned long long>(value));
+    return buffer;
 }
 
 } // namespace
@@ -140,27 +204,46 @@ int wmain() {
                 std::make_shared<wide_string>(L"item-" + std::to_wstring(i)));
         }
 
-        // Первый элемент списка: узел и его значение.
-        g_list_first_node = numbers.empty()
-                                ? nullptr
-                                : static_cast<void*>(
-                                      reinterpret_cast<char*>(&numbers.front()) -
-                                      kListNodeValueOffset);
-        g_list_first_value = numbers.empty() ? nullptr : &numbers.front();
+        // Куча по умолчанию, созданная без флагов.
+        const HANDLE plain_heap = create_heap(0, 0, 0);
 
-        // Корневой узел дерева: в дампе виден как g_tree_root_node.
-        g_tree_root_node = find_tree_root(values);
-        std::wcout << L"list node: " << g_list_first_node
-                   << L", list value: " << g_list_first_value
-                   << L", tree root: " << g_tree_root_node << L'\n';
+        // Куча без сериализации: в дампе у неё другой набор флагов.
+        const HANDLE no_serialize_heap = create_heap(HEAP_NO_SERIALIZE, 0, 0);
+
+        // Куча, выделяющая исключения вместо nullptr: отдельная ветка
+        // обработки ошибок в ntdll.
+        const HANDLE exceptions_heap = create_heap(HEAP_GENERATE_EXCEPTIONS, 0, 0);
+
+        // Куча с LFH: другой механизм выделения внутри того же типа _HEAP.
+        const HANDLE lfh_heap = create_lfh_heap();
+
+        // Куча с собственным reserve/commit: другой размер сегмента.
+        const HANDLE reserving_heap = create_heap(0, 0x100000, 0x10000);
+
+        // Пакет однотипных куч: расширяет PEB.ProcessHeaps за 16 элементов.
+        std::vector<HANDLE> extra_heaps;
+        extra_heaps.reserve(kExtraHeapCount);
+
+        for (std::size_t i = 0; i < kExtraHeapCount; ++i) {
+            extra_heaps.push_back(create_heap(0, 0, 0));
+        }
+
+        std::wcout << L"std::list<uint32_t> items: " << numbers.size() << L'\n';
+        std::wcout << L"std::map<uint32_t, shared_ptr<wstring>> items: "
+                   << values.size() << L'\n';
+        std::wcout << L"plain heap: " << describe_heap(plain_heap) << L'\n';
+        std::wcout << L"no-serialize heap: "
+                   << describe_heap(no_serialize_heap) << L'\n';
+        std::wcout << L"exceptions heap: "
+                   << describe_heap(exceptions_heap) << L'\n';
+        std::wcout << L"LFH heap: " << describe_heap(lfh_heap) << L'\n';
+        std::wcout << L"reserving heap: " << describe_heap(reserving_heap) << L'\n';
+        std::wcout << L"extra heaps: " << extra_heaps.size() << L'\n';
 
         const auto dump_path =
             std::filesystem::current_path() / make_dump_file_name();
         write_minidump(dump_path);
 
-        std::wcout << L"std::list<uint32_t> items: " << numbers.size() << L'\n';
-        std::wcout << L"std::map<uint32_t, shared_ptr<wstring>> items: "
-                   << values.size() << L'\n';
         std::wcout << L"dump: " << dump_path.wstring() << L'\n';
         return 0;
     } catch (const std::exception& error) {

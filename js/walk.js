@@ -1,6 +1,6 @@
 "use strict";
 
-// Обход связного списка с произвольного узла.
+// Скрипт: обход контейнеров MSVC и перечисление хипов процесса.
 //
 //   .scriptload <путь>\js\walk.js
 //   dx @$scriptContents.cmd("list 015306c8")
@@ -9,22 +9,34 @@
 //   dx @$scriptContents.cmd("list 015306c8 0 4")
 //   dx @$scriptContents.cmd("list 015306c8 0 4 -v")
 //   dx @$scriptContents.cmd("list 015306c8 0 8 -v -c dd %x L?4; dq %x L?2")
+//   dx @$scriptContents.cmd("tree 0152d370 -v")
+//   dx @$scriptContents.cmd("heap -v")
+//   dx @$scriptContents.cmd("heap -n 0n2 -v")
 //
 // Команда list: node (обязательный), nextOffset, prevOffset (необязательные).
 //   nextOffset — смещение поля со ссылкой на следующий узел, по умолчанию 0;
 //   prevOffset — смещение поля со ссылкой на предыдущий узел; если задан,
 //        список считается двусвязным и связи проверяются;
-//   -v — подробный вывод: адреса узлов;
-//   -n <count> — максимум нод для обхода; без него ограничения нет;
-//   -c <command> — выполнить команду WinDbg для каждой ноды; должна идти
+//   обход идёт по *(node + nextOffset) до возврата к стартовому узлу.
+//
+// Команда tree: node (обязательный), обход std::map Left/Self/Right.
+//
+// Команда heap: без атрибутов.
+//   Хипы читаются напрямую из PEB (NumberOfHeaps/ProcessHeaps), без !heap.
+//   Каждый хип проверяется по _HEAP.Signature; ошибки печатаются всегда.
+//
+// Общие флаги:
+//   -v — подробный вывод: адрес на строку;
+//   -n <count> — максимум элементов; без него ограничения нет;
+//   -c <command> — выполнить команду WinDbg для каждого элемента; должна идти
 //        последним, весь остаток строки считается командой. Все вхождения
-//        %x заменяются на hex-адрес ноды по размеру указателя.
+//        %x заменяются на hex-адрес по размеру указателя.
+//
 // Без флагов печатается только размер. При достижении лимита печатается
 // size: > 0x<hex> (<dec>). Ошибки проверок печатаются всегда: в -v — в строке
-// узла, без -v — отдельной строкой.
+// элемента, без -v — отдельной строкой.
 // Вывод -c печатается как есть; в -v начинается на строке адреса.
 // Ошибки чтения завершают обход.
-// Обход идёт по *(node + nextOffset) до возврата к стартовому узлу.
 //
 // Числа по умолчанию hex: 10 = 0x10. Десятичные — с префиксом 0n: 0n15 = 15.
 // Смещения могут быть знаковыми: -4, +0x10, -0n4.
@@ -54,6 +66,15 @@ var commandTable = {
             { name: 'node', parse: parseAddress, required: true }
         ],
         run: runTree
+    },
+    heap: {
+        usage: 'heap [-v] [-n count]',
+        flags: {
+            '-v': 'verbose',
+            '-n': { name: 'limit', parse: parseLimit }
+        },
+        attrs: [],
+        run: runHeap
     }
 };
 
@@ -358,6 +379,97 @@ function executeForNode(command, addressHex, continuationPrefix) {
 // Формат размера: hex, затем десятичное в скобках.
 function formatCount(value) {
     return "0x" + value.toString(16) + " (" + value + ")";
+}
+
+// Сигнатура нормального хипа ntdll (_HEAP.Signature).
+var HEAP_SIGNATURE = 0xeeffeeff;
+
+// Твёрдый предел на количество хипов: защита от мусора в PEB.
+var MAX_HEAPS = 0x1000;
+
+// Читает Uint4B. Значение помещается в Number, поэтому приведение безопасно.
+function readUint32(address) {
+    var values = host.memory.readMemoryValues(address, 1, 4);
+
+    if (!values || values.length === 0) {
+        throw new Error("cannot read uint32 at " + address.toString(16));
+    }
+
+    var value = values[0];
+    return typeof value === "number" ? value : value.getLowPart();
+}
+
+// Читает указатель и нормализует в Int64 (на x86 приходит Number).
+function readPointerAt(address) {
+    var values = host.memory.readMemoryValues(address, 1, getPointerSize());
+
+    if (!values || values.length === 0) {
+        throw new Error("cannot read pointer at " + address.toString(16));
+    }
+
+    return toInt64(values[0]);
+}
+
+// Адрес PEB. host.evaluateExpression не понимает @$-псевдорегистры, поэтому
+// значение берётся командой ?: она только вычисляет выражение и не меняет
+// состояние отладчика.
+function getPebAddress() {
+    var output = host.namespace.Debugger.Utility.Control
+        .ExecuteCommand("? @$peb");
+    var message = "";
+
+    for (var line of output) {
+        var text = String(line);
+        var match = /=\s*([0-9a-f`]+)\s*$/i.exec(text);
+
+        if (match) {
+            return host.parseInt64(match[1].replace(/`/g, ""), 16);
+        }
+
+        if (!message && text.trim()) {
+            message = text.trim();
+        }
+    }
+
+    throw new Error(message
+        ? "cannot resolve @$peb: " + message
+        : "cannot resolve @$peb");
+}
+
+// Смещения полей PEB и _HEAP для разбора списка хипов.
+// Берутся из типов ntdll; если символов нет — значения по умолчанию для
+// текущей разрядности (эти поля не менялись с Windows Vista).
+function getHeapOffsets(pointerSize) {
+    var offsets = {
+        numberOfHeaps: pointerSize === 8 ? 0xe8 : 0x88,
+        maximumNumberOfHeaps: pointerSize === 8 ? 0xec : 0x8c,
+        processHeaps: pointerSize === 8 ? 0xf0 : 0x90,
+        signature: pointerSize === 8 ? 0x98 : 0x60
+    };
+
+    function useField(type, field, name) {
+        if (type && type.fields && type.fields[field]) {
+            offsets[name] = type.fields[field].offset.getLowPart();
+        }
+    }
+
+    try {
+        var pebType = host.getModuleType("ntdll", "_PEB");
+        useField(pebType, "NumberOfHeaps", "numberOfHeaps");
+        useField(pebType, "MaximumNumberOfHeaps", "maximumNumberOfHeaps");
+        useField(pebType, "ProcessHeaps", "processHeaps");
+    } catch (error) {
+        // символов ntdll нет — остаются значения по умолчанию
+    }
+
+    try {
+        var heapType = host.getModuleType("ntdll", "_HEAP");
+        useField(heapType, "Signature", "signature");
+    } catch (error) {
+        // символов ntdll нет — остаются значения по умолчанию
+    }
+
+    return offsets;
 }
 
 // Обход списка с указанного узла.
@@ -764,4 +876,150 @@ function runTree(attrs, flags) {
     } else {
         host.diagnostics.debugLog("size: ", formatCount(count), "\n");
     }
+}
+
+// Перечисление хипов процесса.
+// Список берётся не из !heap, а напрямую: PEB.ProcessHeaps — массив указателей
+// размером PEB.NumberOfHeaps (тот же буфер, что ntdll!RtlpProcessHeapsListBuffer).
+// Смещения полей читаются из типов ntdll, при отсутствии символов работают
+// значения по умолчанию. Каждый хип проверяется по _HEAP.Signature.
+function runHeap(attrs, flags) {
+    var pointerSize = getPointerSize();
+    var digits = pointerSize * 2;
+    var verbose = !!(flags && flags.verbose);
+    var limit = flags && flags.limit !== undefined ? flags.limit : null;
+
+    function toHex(value) {
+        var text = value.toString(16).toLowerCase();
+        while (text.length < digits) {
+            text = "0" + text;
+        }
+        return text;
+    }
+
+    function reportSize(count, truncated) {
+        if (truncated) {
+            host.diagnostics.debugLog(
+                "size: > ", formatCount(limit), "\n");
+        } else {
+            host.diagnostics.debugLog("size: ", formatCount(count), "\n");
+        }
+    }
+
+    function fail(message) {
+        host.diagnostics.debugLog(message, "\n");
+        reportSize(0, false);
+    }
+
+    var offsets = getHeapOffsets(pointerSize);
+    var peb;
+
+    try {
+        peb = getPebAddress();
+    } catch (error) {
+        fail(error.message);
+        return;
+    }
+
+    var number;
+    var maximum;
+    var array;
+
+    try {
+        number = readUint32(peb.add(offsets.numberOfHeaps));
+        maximum = readUint32(peb.add(offsets.maximumNumberOfHeaps));
+        array = readPointerAt(peb.add(offsets.processHeaps));
+    } catch (error) {
+        fail("cannot read PEB heaps at " + toHex(peb) + ": " + error.message);
+        return;
+    }
+
+    if (number === 0) {
+        reportSize(0, false);
+        return;
+    }
+
+    // ProcessHeaps — массив на MaximumNumberOfHeaps элементов, поэтому
+    // количество не может его превышать. Плюс твёрдый предел: настоящих
+    // хипов в процессе единицы, десятки в крайнем случае.
+    var count = number;
+
+    if (number > maximum) {
+        host.diagnostics.debugLog(
+            "broken heap count: " + number + ", maximum " + maximum + "\n");
+        count = maximum;
+    }
+
+    if (count > MAX_HEAPS) {
+        host.diagnostics.debugLog(
+            "broken heap count: " + count + ", limit " + MAX_HEAPS + "\n");
+        count = MAX_HEAPS;
+    }
+
+    if (count === 0) {
+        reportSize(0, false);
+        return;
+    }
+
+    if (array.getHighPart() === 0 && array.getLowPart() === 0) {
+        fail("broken ProcessHeaps: null");
+        return;
+    }
+
+    var values;
+
+    try {
+        values = host.memory.readMemoryValues(array, count, pointerSize);
+    } catch (error) {
+        fail("cannot read ProcessHeaps at " + toHex(array) + ": " +
+             error.message);
+        return;
+    }
+
+    if (!values || values.length < count) {
+        fail("cannot read ProcessHeaps at " + toHex(array));
+        return;
+    }
+
+    var visited = 0;
+    var truncated = false;
+
+    for (var index = 0; index < count; index++) {
+        if (limit !== null && visited >= limit) {
+            truncated = true;
+            break;
+        }
+
+        var heap = toInt64(values[index]);
+        var notes = [];
+
+        try {
+            var signature = readUint32(heap.add(offsets.signature));
+
+            if (signature !== HEAP_SIGNATURE) {
+                notes.push("broken signature: 0x" + signature.toString(16) +
+                           ", expected 0x" + HEAP_SIGNATURE.toString(16));
+            }
+        } catch (error) {
+            notes.push("cannot read heap at " + toHex(heap));
+        }
+
+        if (verbose) {
+            var column = toHex(heap);
+
+            if (notes.length) {
+                column += "  ! " + notes.join("; ");
+            }
+
+            host.diagnostics.debugLog(column, "\n");
+        } else {
+            for (var n = 0; n < notes.length; n++) {
+                host.diagnostics.debugLog(notes[n], "\n");
+            }
+        }
+
+        visited++;
+    }
+
+    reportSize(visited, truncated);
 }

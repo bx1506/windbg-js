@@ -5,7 +5,7 @@
 ## Файлы
 
 - Скрипты: `js\`.
-- `walk.js` — обход `std::list` и `std::map`, команды `list` и `tree`.
+- `walk.js` — обход `std::list` и `std::map`, команды `list`, `tree`, `heap`.
 - Комментарии в коде — на русском.
 - Не коммить без явного указания пользователя.
 
@@ -23,6 +23,10 @@
 `String.repeat`, `String.padStart`, `Array.from`, `Object.assign`,
 `Array.map`, `String.trim`, regex, `Date.now`, `for...of` по
 `ExecuteCommand`, `const`/`let`/arrow-функции.
+
+`Int64` в рантайме устроен минимально: `getHighPart()`, `getLowPart()`,
+`add()`, `subtract()`, `compareTo()`, `toString(radix)`. Методов `isNull()`
+и `equals()` нет; `asNumber()` для адресов не использовать.
 
 Поэтому `BigInt` — только через feature-detection:
 
@@ -191,6 +195,91 @@ tree <node> [-v] [-n count] [-c command]
   Ошибки печатаются, обход не прерывают.
 - `head:` печатается только при поиске head (без `-n`).
 - `size:` печатается всегда.
+
+## walk.js: команда heap
+
+```text
+heap [-v] [-n count]
+```
+
+- Перечисляет хипы процесса без `!heap`, напрямую по структурам ntdll.
+- Источник данных — PEB: массив `ProcessHeaps` на `NumberOfHeaps` указателей
+  (то же содержимое, что `ntdll!RtlpProcessHeapsListBuffer`).
+- Адрес PEB берётся командой `? @$peb`: `host.evaluateExpression` не
+  понимает `@$`-псевдорегистры (`Expected expression at '@$peb'`).
+  `?` только вычисляет выражение и состояние отладчика не меняет.
+- Смещения полей ntdll читаются через `host.getModuleType`:
+  - `_PEB`: `NumberOfHeaps`, `MaximumNumberOfHeaps`, `ProcessHeaps`;
+  - `_HEAP`: `Signature`.
+  Если символов ntdll нет, используются значения по умолчанию
+  (x64 / x86): `NumberOfHeaps` 0xE8 / 0x88, `MaximumNumberOfHeaps`
+  0xEC / 0x8C, `ProcessHeaps` 0xF0 / 0x90, `_HEAP.Signature` 0x98 / 0x60.
+- Каждый хип проверяется по `_HEAP.Signature` == `0xEEFFEEFF`. Несовпадение
+  и нечитаемая память печатаются всегда, обход не прерывают. Ошибка
+  относится к записи, поэтому в `size` хип всё равно входит.
+- Защита от мусора в PEB: количество обрезается по `MaximumNumberOfHeaps`
+  и по твёрдому пределу `MAX_HEAPS` (0x1000), при обрезке печатается
+  `broken heap count: ...`.
+- `-v` — адрес каждого хипа; без `-v` печатается только `size:`.
+- `-n` работает как в `list`. Ошибки чтения PEB/массива завершают
+  команду с `size: 0x0 (0)`.
+- Проверено на x64 и x86 дампах: 4 и 3 хипа, все с валидной сигнатурой.
+
+### Как работает GetProcessHeaps (дизасм 17763)
+
+`kernel32!GetProcessHeaps` → `kernelbase!GetProcessHeaps` (просто
+`jmp qword ptr [__imp_RtlGetProcessHeaps]`) → `ntdll!RtlGetProcessHeaps`,
+который вызывает `ntdll!RtlpEnumProcessHeaps(callback, ctx, 2)`.
+
+`RtlpEnumProcessHeaps` перебирает **три** источника, а не один:
+
+1. `PEB->ProcessHeaps[0 .. NumberOfHeaps-1]`;
+2. `RtlpProtectedHeapsList[0 .. RtlpNumberOfProtectedHeaps-1]` (при флаге 2);
+3. `RtlpHpHeapManager.MetadataHeaps[i].Heap`, `i = 0..2`, null пропускается.
+
+Колбэк `RtlGetProcessHeapsCallback` дедупликацией не занимается — просто
+пишет в буфер и увеличивает счётчик.
+
+Сейчас `heap` реализует **только первый источник**. Этого мало: PEB-список
+не является полным (см. ниже), поэтому команду нужно доработать до трёх
+источников с дедупликацией.
+
+### Почему PEB-список неполный
+
+`RtlCreateHeap` в конце создания вызывает
+`RtlpMoveHeapBetweenLists(heap, 0, 1, 0)`, что приводит к
+`RtlpAddHeapToUnprotectedList`:
+
+```text
+mov eax,dword ptr [rbx+0E8h]      ; PEB.NumberOfHeaps
+mov rax,qword ptr [rbx+0F0h]      ; PEB.ProcessHeaps
+mov qword ptr [rax+rcx*8],rsi     ; ProcessHeaps[i] = heap
+inc eax / mov [rbx+0E8h],eax      ; NumberOfHeaps++
+```
+
+При заполнении массив переаллоцируется вдвое больше и копируется. Обратная
+операция `RtlpRemoveHeapFromUnprotectedList` удаляет элемент, **сдвигает**
+остальные и уменьшает `NumberOfHeaps`. Поэтому `NumberOfHeaps` может быть
+меньше числа живых куч: список — это массив с индексом на кучу.
+
+Индекс кучи в массиве — `_HEAP.ProcessHeapsListIndex` (+0xD0 в обоих
+провайдерах); у protected-куч индекс хранится в +0x1C. На дампе 17763
+у 4 куч индексы 1, 2, 3, 4 — ровно позиции в `PEB->ProcessHeaps`.
+
+### Смещения для остальных источников (17763)
+
+- `RtlpProtectedHeapsList` (символ): x64 `0x7ffb41e9fa78`, x86 `0x7765e78c`;
+  счётчик `RtlpNumberOfProtectedHeaps` — x64 `0x7ffb41ea6078`,
+  x86 `0x776614e4`. Оба символа есть в обоих провайдерах.
+- `RtlpHpHeapManager` (символ), `MetadataHeaps` внутри
+  `_RTLP_HP_HEAP_MANAGER`: +0x3090 (x64), +0x1C44 (x86); элемент
+  `_RTLP_HP_METADATA_HEAP_CTX` — 0x10 (x64) / 0x8 (x86), поле `Heap` +0.
+- `_SEGMENT_HEAP.Signature` — +0x08; у обычных куч `_HEAP.Signature`
+  0xEEFFEEFF. Проверять сигнатуру нужно по типу кучи, иначе metadata-кучи
+  будут помечены как битые.
+
+На дампе 17763 protected-куч нет (счётчик 0), все `MetadataHeaps` — null,
+поэтому результаты PEB-обхода и `!heap -s` совпали (4 адреса).
 
 ## std::list в MSVC
 
