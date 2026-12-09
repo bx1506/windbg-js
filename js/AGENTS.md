@@ -198,29 +198,63 @@ tree <node> [-v] [-n count] [-c command]
 ## walk.js: команда heap
 
 ```text
-heap                 — перечислить все хипы процесса
-heap <addr>          — разобрать один хип
-heap -v              — разобрать все хипы
-heap <addr> -a       — блоки и LFH-блоки построчно
+heap           — обойти все хипы процесса, напечатать количество
+heap <addr>    — разобрать только указанный хип
+heap -v        — то же с подробной печатью каждого элемента
+heap <addr> -v — подробный разбор одного хипа
 ```
+
+### Логика
+
+- **Без адреса** обходятся **все** хипы процесса на полную глубину, со всеми
+  проверками целостности. В конце печатается количество хипов.
+- **С адресом** список хипов не запрашивается и не обходится: работаем
+  только с указанным хипом.
+- **-v** включает печать каждого элемента обхода. Без `-v` печатаются только
+  заголовки уровней (`heap`, `segment`, `range`, `uncommitted`).
+- **Ошибки печатаются всегда**, в любом режиме: нечитаемая память, обрыв
+  цепочки `PreviousSize`, выход за `LastValidEntry`, циклы, битые сигнатуры.
+  Итог — строка `problems: N`.
+- Глубина обхода от `-v` не зависит: проверки выполняются всегда.
+
+### Формат вывода
+
+Один пробел на уровень вложенности:
+
+```
+heap <addr>: <тип>
+ encoding: mask=.. size=.. prev=..
+ lfhKey: 0x..
+ segment <addr>:
+ range <first>..<last>: pages N
+  entry <addr>: prev=.. size=.. flags=.. unused=.. busy|free [internal]
+   lfhEntry <addr>: blockSize=.. blockCount=.. blockOffset=..
+   lfhEntry <addr>: index=.. size=.. unused=.. busy|free
+  uncommitted <start>..<end>: 0x.. bytes
+ stats: entries N (busy N, free N), lfh N (busy N, free N)
+problems: N
+```
+
+Уровни: `heap` — 0, `segment`/`range`/`encoding`/`lfhKey` — 1, `entry` — 2,
+`lfhEntry` — 3.
 
 ### Источник списка хипов
 
 1. **Связный список `ntdll!RtlpProcessHeaps`** — основной источник, начиная
    примерно с Windows 10 2004 (проверено на 26100). Запись списка:
    `Flink` +0, `Blink` +ptr, `Heap` +2ptr, `Flags` +3ptr; размер 0x30 (x64)
-   и 0x1C (x86). Обход идёт до возврата к голове, с защитой от циклов.
+   и 0x1C (x86). Обход до возврата к голове, с защитой от циклов.
 2. **`PEB.ProcessHeaps[0 .. NumberOfHeaps-1]`** — резервный путь, если символа
    `RtlpProcessHeaps` нет (17763) или он не резолвится.
 
 Результаты объединяются и дедуплицируются по адресу.
 
-На 26100 `PEB.NumberOfHeaps` равен **1** (там только куча по умолчанию),
+На 26100 `PEB.NumberOfHeaps` равен **1** (только куча по умолчанию),
 а `RtlpProcessHeaps` — 30 записей; на 17763 PEB-список полный.
 
 ### Чтение адресов символов
 
-Только через `?`-выражение (`evaluateAddress`), потому что:
+Только через `?`-выражение (`evaluateAddress`):
 
 - `host.evaluateExpression` не понимает `@$peb` (`Expected expression`);
 - `host.getModuleSymbolAddress` на **x86 возвращает `null`** для data-символов
@@ -230,13 +264,14 @@ heap <addr> -a       — блоки и LFH-блоки построчно
 
 ### Тип кучи
 
-Определяется по dword `+0x10`:
+По dword `+0x10`:
 
 - `0xFFEEFFEE` — классический `_HEAP` (`SegmentSignature`);
 - `0xDDEEDDEE` — `_SEGMENT_HEAP` (`Signature`).
 
-Тип печатается в строке хипа: `heap` или `segment`. Protected-кучи
-помечаются `! protected`.
+Печатается как `heap` или `segment`. `_SEGMENT_HEAP` распознаётся, но внутрь
+не обходится (на проверенных дампах таких куч нет). Protected-кучи
+помечаются `protected`.
 
 ### Разбор содержимого
 
@@ -260,23 +295,20 @@ mov  eax,[rbp+8]              ; первые 4 байта заголовка б�
 test [rbx+7Ch],eax            ; EncodeFlagMask & raw != 0 => блок закодирован
 xor  ax,word ptr [rbx+88h]    ; Size         ^= Encoding.Size
 xor  dx,word ptr [rbx+8Ch]    ; PreviousSize ^= Encoding.PreviousSize
-movzx eax,byte ptr [rbp+0Ah]  ; Flags
-movzx eax,byte ptr [rbp+0Fh]  ; UnusedBytes
 ```
 
-Флаги тоже кодируются: `Flags ^= Encoding.Flags` (проверено на дампах;
-без этого на x86 получались ложные `internal`-блоки).
-
-Различия разрядностей:
+Флаги тоже кодируются: `Flags ^= Encoding.Flags`. Без этого на x86 все блоки
+получали флаг `internal`, что давало ложные LFH-подсегменты и ошибки
+целостности.
 
 | | x64 | x86 |
 |---|---|---|
 | Размер заголовка | 16 байт | 8 байт |
 | Size/Flags | +8 dword | +0 dword |
 | PreviousSize/Unused | +12 dword | +4 dword |
-| Единица размера | 16 байт | 8 байт (Granularity 8) |
+| Единица размера | 16 байт | 8 байт |
 
-Занятость блока — младший бит `Flags`. Бит `0x08` помечает `internal`-блок,
+Занятость блока — младший бит `Flags`. Бит `0x08` — `internal`-блок,
 внутри которого лежат LFH-аллокации.
 
 ### LFH-блоки
@@ -292,13 +324,12 @@ LFH-аллокации не входят в цепочку блоков: они 
 | Байт состояния (`UnusedBytes`) | +0x0F | +0x07 |
 
 Размер LFH-блока: `(blockSize - firstOffset) / count`, округление вниз до
-гранулярности (16 на x64, 8 на x86). Формула проверена на всех подсегментах
-дампов 26100 и 17763 на обеих разрядностях.
+гранулярности (16 на x64, 8 на x86). Проверено на всех подсегментах дампов
+26100 и 17763 обеих разрядностей.
 
-Состояние блока — байт `UnusedBytes`:
+Состояние блока:
 
-- бит `0x80` — блок существует в подсегменте (иначе подсегмент здесь не
-  начинается и `internal`-блок имеет другое назначение);
+- бит `0x80` — блок существует (иначе `internal`-блок другого назначения);
 - младшие 6 бит — `UnusedBytes`; блок занят, если они не нулевые
   (дизасм `RtlpWalkLFHBlock`: `test al,3Fh` / `je` -> свободен);
 - размер занятого блока = `blockSize - UnusedBytes`.
@@ -308,34 +339,16 @@ LFH-аллокации не входят в цепочку блоков: они 
 
 ### Проверки целостности
 
-- `PreviousSize` каждого блока должен совпадать с `Size` предыдущего
-  (`broken prev at <addr>: got X, expected Y`).
-- Блок не должен выходить за `LastValidEntry` (`overruns segment end`).
-- Нулевой размер и повтор адреса (`loop`) прерывают обход сегмента.
-- Счётчик проблем суммируется как `integrity problems: N`.
+- `PreviousSize` блока должен совпадать с `Size` предыдущего
+  (`broken prev 0x.., expected 0x..`).
+- Блок не должен выходить за `LastValidEntry` (`overruns segment by 0x..`).
+- Нулевой размер и повтор адреса (`loop detected`) прерывают сегмент.
+- Счётчик проблем суммируется как `problems: N` и печатается всегда.
 
-### Вывод
-
-```
-<addr>  heap
-  encoding: mask=0x100000 size=0x9c76 prev=0x5060
-  lfh key: 0x8786327c
-    segment <base>: pages=N, entries A..B
-        lfh: blockSize=0x20 blockCount=29 blockOffset=0x50
-        lfh entry <addr> index=00 busy unused=0xc
-      <addr>: busy size=0x.. prev=0x.. flags=0x.. unused=0x.. internal
-      uncommitted A..B, skipped 0x..
-  uncommitted ranges: N
-  segments: N, blocks: N (busy N, free N)
-  lfh blocks: N (busy N, free N)
-  lfh buckets: N subsegments=N blocks=N free=N
-  virtual blocks: N, uncommitted ranges: N
-```
-
-`-v` включает разбор (для всех хипов без адреса), `-a` — построчные блоки.
+### Сверка
 
 Сверено с `!heap -a` на дампах 17763 и 26100 (x86/x64): размеры, флаги,
-занятость и адреса LFH-блоков совпадают. Разница в количестве блоков ровно
+занятость и адреса LFH-блоков совпадают. Разница в числе блоков ровно
 на один — `!heap -a` показывает заголовок кучи, который не входит в цепочку.
 
 ## std::list в MSVC
