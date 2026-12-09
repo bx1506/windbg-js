@@ -223,55 +223,62 @@ heap <addr> -v — подробный разбор одного хипа
 Один пробел на уровень вложенности:
 
 ```
-heap <addr>:
- encoding: xorKey=00005060d6529c76
- lfhKey: 8786327c
- segment <addr>:
- range <first>..<last>: pages 000ff
-  entry <addr>: prev=00740 size=00050 flags=01 unused=14 busy
-   lfhSubsegment <addr>: blockSize=00020 blockCount=001d blockOffset=50
-    lfhEntry <addr>: index=000 size=00014 unused=0c busy
+heap <addr>: xorKey 9122cc107890 lfhKey a321dee6
+ segment <addr>: range <first>..<last> pages ff
+  entry <addr>: prev   740 size  1c90 flags 00 unused 00 free
+   lfhSubsegment <addr>: blockSize 90 blockCount 1b blockOffset 50
+    lfhEntry <addr>: index   0 size    80 unused 10 busy
     tail <addr>: 0x20 bytes
   uncommitted <start>..<end>: 0xce000 bytes
- stats: entries N (busy N, free N), lfh N (busy N, free N)
+ virtualBlock <addr>: reserve 0x108000 commit 0x101000
+ stats: entries 47 (busy 35 [562952], free 12 [290640]), lfh 130 (busy 44 [191104], free 86 [205920])
 problems: N
 ```
 
-Значения полей — hex без префикса `0x`, дополнены ведущими нулями до
-фиксированной ширины, чтобы колонки совпадали во всех строках:
+`xorKey` и `lfhKey` печатаются в строке кучи, диапазон сегмента — в строке
+сегмента: отдельные строки на эти поля удваивали вывод без новой
+информации.
 
-| Поле | Ширина | Предел |
-|---|---|---|
-| адреса, `xorKey` | 16 (x64) / 8 (x86) | адрес |
-| `lfhKey` | 8 | ULong |
-| `prev`, `size`, `blockSize`, `pages` | 5 | Uint2B × 16, до 0x10000 |
-| `blockCount`, `blocks`, `free` | 4 / 5 | Uint2B |
-| `index` | 3 | до 0xFFF |
-| `flags`, `unused`, `blockOffset` | 2 | UChar, 6 бит |
+Значения отделяются от имени пробелом, а не `=`: так строка читается
+свободнее. Исключений нет, кроме `stats:` и `problems:`, где стоит двоеточие.
 
-Всё перечисленное — hex, включая `blockCount` (ширина 4) и `pages`
-(ширина 5): проект и так использует hex по умолчанию.
+Выравнивание нужно только там, где строки идут подряд и их значения
+сравниваются глазами:
+
+| Вид | Где |
+|---|---|
+| нулями до ширины | `flags`, `unused` — двухсимвольные поля |
+| пробелами до ширины | `prev` и `size` (5), `index` (3) |
+| никогда | всё остальное |
+
+Адреса всегда печатаются полной шириной: 16 знаков на x64, 8 на x86.
+
+Строки, которые не повторяются подряд, не выравниваются вообще: свойства
+кучи (`xorKey`, `lfhKey`), сегмента (`pages`), `lfhSubsegment`, `tail`,
+`uncommitted`, `virtualBlock`, `stats:`, `problems:` и тексты ошибок. В
+ошибках выравнивания нет ни у одного значения, кроме адресов.
+
+`stats:` печатает количество и суммарный размер в десятичном виде, размер —
+в квадратных скобках: `busy 35 [562952]`. Суммы не выравниваются.
 
 Размеры `uncommitted`, `reserve` и `commit` не выравниваются: печатаются
 как `0x..` без ведущих нулей. Для `uncommitted` это подтвердили данные —
 все значения на проверенных дампах не больше `0xff000` (5 знаков), но
 выравнивание до 16/8 давало 11–12 ведущих нулей в каждой строке.
 
-`stats:`, `heaps:` и `problems:` остаются как были: десятичные счётчики без
-выравнивания, `heaps:` — в формате `0x1e (30)`.
+`heaps:` и `problems:` остаются как были: `heaps:` — в формате `0x1e (30)`.
 
 Ширина 5 у `prev`/`size` — это предел поля (`0xFFFF` единиц по 16 байт =
 `0xFFFF0`), а не предел сегмента (255 страниц → `0xFF000`). Поэтому ширины
 не подгоняются под текущие дампы: иначе редкий сегмент больше 16 МБ
 разъехался бы по колонкам.
 
-Тип кучи печатается только для нетипичных случаев: строка `heap <addr>:
-segment_heap` для `_SEGMENT_HEAP` или `heap <addr>: unknown`. Для обычной
-`_HEAP` тип опускается — слово `heap` уже есть в начале строки.
+Тип кучи печатается только для нетипичных случаев, последним словом в
+строке кучи: `heap <addr>: xorKey .. lfhKey .. segment_heap` или
+`... unknown`. Для обычной `_HEAP` тип опускается.
 
-Уровни: `heap` — 0, `segment`/`range`/`encoding`/`lfhKey`/`uncommitted`/
-`virtualBlock`/`stats` — 1, `entry` — 2, `lfhSubsegment` — 3, `lfhEntry` и
-`tail` — 4.
+Уровни: `heap` — 0, `segment`/`uncommitted`/`virtualBlock`/`stats` — 1,
+`entry` — 2, `lfhSubsegment` — 3, `lfhEntry` и `tail` — 4.
 
 `tail` — остаток `internal`-блока после последнего LFH-блока:
 `blockSize - (blockOffset + blockSize блока * blockCount)`. Это обычный
