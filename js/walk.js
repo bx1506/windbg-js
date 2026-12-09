@@ -12,7 +12,6 @@
 //   dx @$scriptContents.cmd("tree 0152d370 -v")
 //   dx @$scriptContents.cmd("heap -v")
 //   dx @$scriptContents.cmd("heap 01526000")
-//   dx @$scriptContents.cmd("heap 01526000 -a")
 //
 // Команда list: node (обязательный), nextOffset, prevOffset (необязательные).
 //   nextOffset — смещение поля со ссылкой на следующий узел, по умолчанию 0;
@@ -27,7 +26,7 @@
 //   -v — подробный разбор: сегменты, блоки, LFH-блоки, виртуальные блоки,
 //        незакоммиченные диапазоны, LFHKey и параметры кодирования.
 //        Без адреса -v разбирает все хипы подряд.
-//   -a — добавляет построчный вывод блоков и LFH-блоков.
+//        Без -v печатается только количество хипов.
 //
 // Общие флаги:
 //   -v — подробный вывод: адрес на строку;
@@ -1165,7 +1164,7 @@ function readHeapEncoding(heap, offsets, is64) {
             size: lowWord & 0xffff,
             previousSize: highWord & 0xffff,
             flags: (lowWord >>> 16) & 0xff,
-            keyHex: "0x" + hex8(highWord) + hex8(lowWord)
+            keyHex: hex8(highWord) + hex8(lowWord)
         };
     } catch (error) {
         return null;
@@ -1282,6 +1281,26 @@ function findUncommittedRange(ranges, address) {
     return null;
 }
 
+// Значение поля фиксированной ширины — hex без префикса 0x, с ведущими
+// нулями. Ширины подобраны по предельным значениям полей (см. AGENTS.md):
+// размеры и смещения 5, флаги и unused 2, индекс LFH-блока 3.
+// Принимает и Number, и Int64: у обоих есть toString(radix).
+function hexField(width, value) {
+    var text = value.toString(16);
+
+    // Отрицательное значение — признак битых данных: не дополняем, чтобы
+    // минус не терялся за ведущими нулями.
+    if (text.charAt(0) === "-") {
+        return text;
+    }
+
+    while (text.length < width) {
+        text = "0" + text;
+    }
+
+    return text;
+}
+
 // Форматирование строки вывода: "<отступ><тип> <адрес>: <детали>".
 // Отступ — один пробел на уровень вложенности: heap 0, segment 1,
 // entry 2, lfhSubsegment 3, lfhEntry 4.
@@ -1319,15 +1338,18 @@ function walkSegmentEntries(segment, offsets, encoding, ranges, detail, digits,
         first = readPointerAt(segment.add(offsets.segmentFirst));
         last = readPointerAt(segment.add(offsets.segmentLast));
     } catch (error) {
-        out.emit(" segment " + toHexAddress(segment, digits) +
-                 ": cannot read header");
+        out.error(" segment " + toHexAddress(segment, digits) +
+                  ": cannot read header");
         stats.broken++;
         return stats;
     }
 
-    out.emit(heapLine(1, "segment", toHexAddress(base, digits), ""));
-    out.emit(heapLine(1, "range", toHexAddress(first, digits) +
-             ".." + toHexAddress(last, digits), "pages " + pages));
+    if (detail) {
+        out.emit(heapLine(1, "segment", toHexAddress(base, digits), ""));
+        out.emit(heapLine(1, "range", toHexAddress(first, digits) +
+                 ".." + toHexAddress(last, digits),
+                 "pages " + hexField(5, pages)));
+    }
 
     var current = first;
     var prevSize = -1;
@@ -1337,8 +1359,8 @@ function walkSegmentEntries(segment, offsets, encoding, ranges, detail, digits,
         var key = addressKey(current);
 
         if (seen.has(key)) {
-            out.emit(" entry " + toHexAddress(current, digits) +
-                     ": loop detected");
+            out.error(" entry " + toHexAddress(current, digits) +
+                      ": loop detected");
             stats.broken++;
             break;
         }
@@ -1348,9 +1370,13 @@ function walkSegmentEntries(segment, offsets, encoding, ranges, detail, digits,
         var gap = findUncommittedRange(ranges, current);
 
         if (gap !== null) {
-            out.emit(heapLine(2, "uncommitted", toHexAddress(current, digits) +
-                     ".." + toHexAddress(gap.end, digits),
-                     "0x" + gap.size.toString(16) + " bytes"));
+            if (detail) {
+                out.emit(heapLine(2, "uncommitted",
+                    toHexAddress(current, digits) +
+                    ".." + toHexAddress(gap.end, digits),
+                    "0x" + gap.size.toString(16) + " bytes"));
+            }
+
             current = gap.end;
             prevSize = -1;
             continue;
@@ -1361,33 +1387,33 @@ function walkSegmentEntries(segment, offsets, encoding, ranges, detail, digits,
         try {
             decoded = decodeHeapEntry(current, encoding, is64);
         } catch (error) {
-            out.emit(" entry " + toHexAddress(current, digits) +
-                     ": cannot read");
+            out.error(" entry " + toHexAddress(current, digits) +
+                      ": cannot read");
             stats.broken++;
             break;
         }
 
         if (decoded.size === 0) {
-            out.emit(" entry " + toHexAddress(current, digits) +
-                     ": zero size");
+            out.error(" entry " + toHexAddress(current, digits) +
+                      ": zero size");
             stats.broken++;
             break;
         }
 
         // Цепочка размеров: PreviousSize обязан совпасть с Size предыдущего.
         if (prevSize >= 0 && decoded.prev !== prevSize) {
-            out.emit(" entry " + toHexAddress(current, digits) +
-                     ": broken prev 0x" + decoded.prev.toString(16) +
-                     ", expected 0x" + prevSize.toString(16));
+            out.error(" entry " + toHexAddress(current, digits) +
+                      ": broken prev 0x" + decoded.prev.toString(16) +
+                      ", expected 0x" + prevSize.toString(16));
             stats.broken++;
         }
 
         var next = current.add(decoded.size);
 
         if (compareAddress(next, last) > 0) {
-            out.emit(" entry " + toHexAddress(current, digits) +
-                     ": overruns segment by 0x" +
-                     next.subtract(last).toString(16));
+            out.error(" entry " + toHexAddress(current, digits) +
+                      ": overruns segment by 0x" +
+                      next.subtract(last).toString(16));
             stats.broken++;
             break;
         }
@@ -1400,10 +1426,10 @@ function walkSegmentEntries(segment, offsets, encoding, ranges, detail, digits,
 
         if (detail) {
             out.emit(heapLine(2, "entry", toHexAddress(current, digits),
-                "prev=0x" + decoded.prev.toString(16) +
-                " size=0x" + decoded.size.toString(16) +
-                " flags=0x" + decoded.flags.toString(16) +
-                " unused=0x" + decoded.unused.toString(16) +
+                "prev=" + hexField(5, decoded.prev) +
+                " size=" + hexField(5, decoded.size) +
+                " flags=" + hexField(2, decoded.flags) +
+                " unused=" + hexField(2, decoded.unused) +
                 (decoded.busy ? " busy" : " free") +
                 (isLfhInternalBlock(decoded) ? " internal" : "")));
         }
@@ -1411,7 +1437,7 @@ function walkSegmentEntries(segment, offsets, encoding, ranges, detail, digits,
         // LFH-аллокации лежат внутри internal-блока.
         if (isLfhInternalBlock(decoded)) {
             var lfhStats = walkLfhSubsegment(
-                current, decoded.size, digits, detail, out);
+                current, decoded.size, decoded.unused, digits, detail, out);
 
             stats.lfhBlocks += lfhStats.blocks;
             stats.lfhBusy += lfhStats.busy;
@@ -1424,8 +1450,8 @@ function walkSegmentEntries(segment, offsets, encoding, ranges, detail, digits,
         current = next;
 
         if (stats.blocks > 0x100000) {
-            out.emit(" entry " + toHexAddress(current, digits) +
-                     ": too many blocks, stop");
+            out.error(" entry " + toHexAddress(current, digits) +
+                      ": too many blocks, stop");
             stats.broken++;
             break;
         }
@@ -1466,19 +1492,40 @@ function isLfhInternalBlock(decoded) {
     return (decoded.flags & LFH_INTERNAL_FLAG) !== 0;
 }
 
-function walkLfhSubsegment(block, blockSize, digits, detail, out) {
+// Смещение первого LFH-блока внутри "internal"-блока.
+//
+// Первый блок идёт сразу за _HEAP_LFH_SUBSEGMENT, у которой последнее поле —
+// BlockBitmap: [1] Uint32 на x86 и [1] Uint64 на x64. Его фактический размер
+// растёт с числом блоков, поэтому смещение первого блока не константа:
+//
+//   x86: 0x24 + 4 * ceil(count / 32), вверх до 8;
+//   x64: 0x48 + 8 * ceil(count / 64), вверх до 16.
+//
+// При count <= 32 (x86) и <= 64 (x64) получаются привычные 0x28 и 0x50.
+// На 17763 x86 подсегменты с 35 блоками начинаются с 0x30 — их старый
+// фиксированный 0x28 давал сдвиг на блок и отрицательный size.
+function lfhHeaderOffset(x64, count) {
+    var base = x64 ? 0x48 : 0x24;
+    var wordBits = x64 ? 64 : 32;
+    var wordBytes = wordBits / 8;
+    var granularity = x64 ? 16 : 8;
+    var bitmap = Math.ceil(count / wordBits) * wordBytes;
+
+    return Math.ceil((base + bitmap) / granularity) * granularity;
+}
+
+function walkLfhSubsegment(block, blockSize, blockUnused, digits, detail, out) {
     var result = { blocks: 0, busy: 0, free: 0, broken: 0 };
     var x64 = getPointerSize() === 8;
     var countOffset = x64 ? 0x30 : 0x1c;
-    var headerOffset = x64 ? 0x50 : 0x28;
     var stateOffset = x64 ? 0x0f : 0x07;
     var count;
 
     try {
         count = readUint32(block.add(countOffset)) & 0xffff;
     } catch (error) {
-        out.emit("   lfhSubsegment " + toHexAddress(block, digits) +
-                 ": cannot read block count");
+        out.error("   lfhSubsegment " + toHexAddress(block, digits) +
+                  ": cannot read block count");
         result.broken++;
         return result;
     }
@@ -1486,6 +1533,8 @@ function walkLfhSubsegment(block, blockSize, digits, detail, out) {
     if (count === 0) {
         return result;
     }
+
+    var headerOffset = lfhHeaderOffset(x64, count);
 
     var firstState;
 
@@ -1502,14 +1551,19 @@ function walkLfhSubsegment(block, blockSize, digits, detail, out) {
     }
 
     if (count > 0x1000) {
-        out.emit("   lfhSubsegment " + toHexAddress(block, digits) +
-                 ": invalid block count " + count);
+        out.error("   lfhSubsegment " + toHexAddress(block, digits) +
+                  ": invalid block count " + count);
         result.broken++;
         return result;
     }
 
     var granularity = x64 ? 0x10 : 0x08;
-    var available = blockSize - headerOffset;
+    // Доступный объём сетки. Проверено сверкой с !heap -x: на x64 из него
+    // вычитается UnusedBytes самого "internal"-блока, на x86 — нет.
+    // Без вычитания на x64 шаг завышается на грануляцию.
+    var available = x64
+        ? blockSize - headerOffset - blockUnused
+        : blockSize - headerOffset;
 
     if (available < granularity) {
         return result;
@@ -1521,10 +1575,12 @@ function walkLfhSubsegment(block, blockSize, digits, detail, out) {
         return result;
     }
 
-    out.emit(heapLine(3, "lfhSubsegment", toHexAddress(block, digits),
-        "blockSize=0x" + step.toString(16) +
-        " blockCount=" + count +
-        " blockOffset=0x" + headerOffset.toString(16)));
+    if (detail) {
+        out.emit(heapLine(3, "lfhSubsegment", toHexAddress(block, digits),
+            "blockSize=" + hexField(5, step) +
+            " blockCount=" + hexField(4, count) +
+            " blockOffset=" + hexField(2, headerOffset)));
+    }
 
     var entry = block.add(headerOffset);
     var end = block.add(blockSize);
@@ -1537,8 +1593,8 @@ function walkLfhSubsegment(block, blockSize, digits, detail, out) {
             state = heapValue(host.memory.readMemoryValues(
                 entry.add(stateOffset), 1, 1)[0]);
         } catch (error) {
-            out.emit("    lfhEntry " + toHexAddress(entry, digits) +
-                     ": cannot read");
+            out.error("    lfhEntry " + toHexAddress(entry, digits) +
+                      ": cannot read");
             result.broken++;
             break;
         }
@@ -1560,9 +1616,9 @@ function walkLfhSubsegment(block, blockSize, digits, detail, out) {
 
         if (detail) {
             out.emit(heapLine(4, "lfhEntry", toHexAddress(entry, digits),
-                "index=" + (index < 0x10 ? "0" : "") + index.toString(16) +
-                " size=0x" + (busy ? step - unused : step).toString(16) +
-                " unused=0x" + unused.toString(16) +
+                "index=" + hexField(3, index) +
+                " size=" + hexField(5, busy ? step - unused : step) +
+                " unused=" + hexField(2, unused) +
                 (busy ? " busy" : " free")));
         }
 
@@ -1574,8 +1630,9 @@ function walkLfhSubsegment(block, blockSize, digits, detail, out) {
 }
 
 // Подробный разбор одного хипа.
-// out.emit(line) печатает строку; out.depth === false скрывает вложенные
-// элементы (они всё равно обходятся и проверяются).
+// out.emit(line) печатает строку только в подробном режиме; out.error(line)
+// печатает всегда — ошибки видны и без -v. Вложенные элементы всё равно
+// обходятся и проверяются.
 function reportHeapContents(heap, kind, options, digits, out) {
     var offsets = getHeapWalkOffsets(getPointerSize());
     var is64 = getPointerSize() === 8;
@@ -1583,23 +1640,28 @@ function reportHeapContents(heap, kind, options, digits, out) {
 
     // Тип печатается только для нетипичных куч: для обычной _HEAP слово
     // "heap" в начале строки избыточно.
-    out.emit(heapLine(0, "heap", toHexAddress(heap, digits),
-        kind === "heap" ? "" : kind));
+    if (detail) {
+        out.emit(heapLine(0, "heap", toHexAddress(heap, digits),
+            kind === "heap" ? "" : kind));
+    }
 
     var encoding = readHeapEncoding(heap, offsets, is64);
     var lfhKey = readLfhKey();
 
-    out.emit(heapLine(1, "encoding", "",
-        encoding ? "xorKey=" + encoding.keyHex : "unreadable"));
+    if (detail) {
+        out.emit(heapLine(1, "encoding", "",
+            encoding ? "xorKey=" + encoding.keyHex : "unreadable"));
 
-    out.emit(heapLine(1, "lfhKey", "",
-        lfhKey === null ? "unreadable" : "0x" + lfhKey.toString(16)));
+        out.emit(heapLine(1, "lfhKey", "",
+            lfhKey === null ? "unreadable" : hexField(8, lfhKey)));
+    }
 
     if (kind !== "heap") {
-        out.emit(heapLine(1, "walk", "",
+        out.error(heapLine(1, "walk", "",
             kind === "segment_heap"
                 ? "segment heap: walking is not implemented"
                 : "not a heap: walking is not possible"));
+
         return { problems: 0, lfhBlocks: 0, lfhBusy: 0, lfhFree: 0 };
     }
 
@@ -1610,7 +1672,7 @@ function reportHeapContents(heap, kind, options, digits, out) {
         segments = collectList(heap.add(offsets.segmentList),
                                offsets.segmentLink, 0x1000);
     } catch (error) {
-        out.emit(heapLine(1, "segments", "",
+        out.error(heapLine(1, "segments", "",
             "cannot read segment list: " + error.message));
         return { problems: 1, lfhBlocks: 0, lfhBusy: 0, lfhFree: 0 };
     }
@@ -1645,7 +1707,7 @@ function reportHeapContents(heap, kind, options, digits, out) {
                 " commit=0x" + commit.toString(16)));
         }
     } catch (error) {
-        out.emit(heapLine(1, "virtualBlocks", "", error.message));
+        out.error(heapLine(1, "virtualBlocks", "", error.message));
         total.broken++;
     }
 
@@ -1668,7 +1730,7 @@ function reportHeapContents(heap, kind, options, digits, out) {
             walkLfhBuckets(heap, offsets, detail, digits, out);
         }
     } catch (error) {
-        out.emit(heapLine(1, "lfhBuckets", "", error.message));
+        out.error(heapLine(1, "lfhBuckets", "", error.message));
     }
 
     if (detail) {
@@ -1745,16 +1807,17 @@ function walkLfhBuckets(heap, offsets, detail, digits, out) {
                 freeCount = readUint32(
                     subsegment.add(offsets.lfhFreeCount)) & 0xffff;
             } catch (error) {
-                out.emit(heapLine(2, "lfhBucket",
+                out.error(heapLine(2, "lfhBucket",
                     toHexAddress(subsegment, digits), "cannot read"));
                 continue;
             }
 
             out.emit(heapLine(2, "lfhBucket",
                 toHexAddress(subsegment, digits),
-                "bucket=" + index +
-                " blockSize=0x" + (blockSize * 16).toString(16) +
-                " blocks=" + blockCount + " free=" + freeCount));
+                "bucket=" + hexField(3, index) +
+                " blockSize=" + hexField(5, blockSize * 16) +
+                " blocks=" + hexField(5, blockCount) +
+                " free=" + hexField(5, freeCount)));
         }
     }
 }
@@ -1772,7 +1835,16 @@ function runHeap(attrs, flags) {
     var limit = flags && flags.limit !== undefined ? flags.limit : null;
 
     var out = {
+        // Обычный вывод печатается только в подробном режиме.
         emit: function (line) {
+            if (!verbose) {
+                return;
+            }
+
+            host.diagnostics.debugLog(line, "\n");
+        },
+        // Ошибки печатаются в любом режиме.
+        error: function (line) {
             host.diagnostics.debugLog(line, "\n");
         }
     };
@@ -1800,7 +1872,11 @@ function runHeap(attrs, flags) {
 
         totalProblems += result.problems;
 
-        if (verbose) {
+        if (!verbose) {
+            reportSize(1, false);
+        }
+
+        if (totalProblems > 0) {
             host.diagnostics.debugLog(
                 "problems: " + totalProblems + "\n");
         }
