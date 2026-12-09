@@ -321,7 +321,11 @@ segment_heap` для `_SEGMENT_HEAP` или `heap <addr>: unknown`. Для об�
 - **Сегменты**: `_HEAP.SegmentList` → `_HEAP_SEGMENT.SegmentListEntry`
   (x64 +0x18, x86 +0x10).
 - **Блоки**: цепочка от `FirstEntry` до `LastValidEntry`.
-- **Виртуальные блоки**: `_HEAP.VirtualAllocdBlocks`.
+- **Виртуальные блоки**: `_HEAP.VirtualAllocdBlocks`. Блок разбирается как
+  обычная запись: заголовок `_HEAP_ENTRY` лежит в `BusyBlock` (`+0x30` x64,
+  `+0x18` x86), ntdll проходит его общим путём обработки записи. Проверяется
+  кратность `CommitSize` странице, вместимость заголовка, бит занятости и
+  контрольная сумма.
 - **Незакоммиченные диапазоны**: `_HEAP.UCRList` (x64 +0xF0, x86 +0x8C).
   Не `UCRSegmentList` — там список сегментов, в которых лежат дескрипторы.
   Без пропуска UCR-диапазонов обход упирается в незакоммиченную память.

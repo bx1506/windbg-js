@@ -1052,6 +1052,10 @@ function getHeapWalkOffsets(pointerSize) {
 
         vaCommit: x64 ? 0x020 : 0x010,
         vaReserve: x64 ? 0x028 : 0x014,
+        // BusyBlock — заголовок _HEAP_ENTRY внутри _HEAP_VIRTUAL_ALLOC_ENTRY.
+        // RtlpWalkHeap берёт его как node + 0x30 (x64) / node + 0x18 (x86)
+        // и разбирает общим путём обработки записи.
+        vaBusyBlock: x64 ? 0x030 : 0x018,
 
         ucrAddress: x64 ? 0x020 : 0x010,
         ucrSize: x64 ? 0x028 : 0x014,
@@ -1119,6 +1123,7 @@ function getHeapWalkOffsets(pointerSize) {
         var vaType = host.getModuleType("ntdll", "_HEAP_VIRTUAL_ALLOC_ENTRY");
         useField(vaType, "CommitSize", "vaCommit");
         useField(vaType, "ReserveSize", "vaReserve");
+        useField(vaType, "BusyBlock", "vaBusyBlock");
     } catch (error) {
         // символов ntdll нет — остаются значения по умолчанию
     }
@@ -1861,6 +1866,68 @@ function walkLfhSubsegment(block, blockSize, heap, key, digits, detail, out) {
     return result;
 }
 
+// Проверки виртуального блока по RtlpWalkHeap.
+//
+// Запись списка _HEAP.VirtualAllocdBlocks обходится как обычная запись:
+// ntdll берёт BusyBlock (node + 0x30 / + 0x18) и обрабатывает его общим
+// путём — раскодирует XOR-ом с _HEAP.Encoding, проверяет бит занятости
+// и контрольную сумму SmallTagIndex.
+//
+// CommitSize — размер закоммиченной части в байтах, он всегда кратен
+// странице: ntdll округляет его вверх по 4 КБ при выделении.
+//
+// Возвращает число найденных проблем.
+function checkVirtualBlock(node, offsets, encoding, commitSize, digits, out) {
+    var problems = 0;
+    var is64 = getPointerSize() === 8;
+    var granule = is64 ? 16 : 8;
+    var headerOffset = offsets.vaBusyBlock;
+    var header = node.add(headerOffset);
+
+    function fail(text) {
+        out.error(heapLine(1, "virtualBlock", toHexAddress(node, digits), text));
+        problems++;
+    }
+
+    // CommitSize приходит Int64; для проверок достаточно младших 32 бит:
+    // размер закоммиченной части в этих дампах много меньше 4 ГБ.
+    var low = commitSize.getLowPart() >>> 0;
+    var high = commitSize.getHighPart();
+
+    var decoded;
+
+    try {
+        decoded = decodeHeapEntry(header, encoding, is64);
+    } catch (error) {
+        fail("cannot read BusyBlock");
+        return problems;
+    }
+
+    // CommitSize обязан быть кратен странице и вмещать заголовок с данными.
+    if ((low & 0xfff) !== 0) {
+        fail("commitSize 0x" + commitSize.toString(16) +
+             " is not page aligned");
+    }
+
+    if (high === 0 && low < headerOffset + granule) {
+        fail("commitSize 0x" + commitSize.toString(16) +
+             " does not fit the header");
+        return problems;
+    }
+
+    // Общий путь проверки записи: занятость и контрольная сумма.
+    if (!decoded.busy) {
+        fail("BusyBlock is not busy: flags=" + hexField(2, decoded.flags));
+    }
+
+    if (!decoded.checksumOk) {
+        fail("BusyBlock checksum mismatch: size=" + hexField(5, decoded.size) +
+             " flags=" + hexField(2, decoded.flags));
+    }
+
+    return problems;
+}
+
 // Подробный разбор одного хипа.
 // out.emit(line) печатает строку только в подробном режиме; out.error(line)
 // печатает всегда — ошибки видны и без -v. Вложенные элементы всё равно
@@ -1938,6 +2005,9 @@ function reportHeapContents(heap, kind, options, digits, out) {
             out.emit(heapLine(1, "virtualBlock", toHexAddress(blocks[v], digits),
                 "reserve=0x" + reserve.toString(16) +
                 " commit=0x" + commit.toString(16)));
+
+            total.broken += checkVirtualBlock(
+                blocks[v], offsets, encoding, commit, digits, out);
         }
     } catch (error) {
         out.error(heapLine(1, "virtualBlocks", "", error.message));
