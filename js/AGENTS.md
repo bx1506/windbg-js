@@ -5,8 +5,7 @@
 ## Файлы
 
 - Скрипты: `js\`.
-- `walk.js` — обход `std::list` и `std::map`, команды `list`, `tree`, `heap`.
-- Комментарии в коде — на русском.
+- `walk.js` — обход `std::list` и `std::map`, команды `list`, `tree`, `heap`.- Комментарии в коде — на русском.
 - Не коммить без явного указания пользователя.
 
 ## Два провайдера JS
@@ -199,87 +198,145 @@ tree <node> [-v] [-n count] [-c command]
 ## walk.js: команда heap
 
 ```text
-heap [-v] [-n count]
+heap                 — перечислить все хипы процесса
+heap <addr>          — разобрать один хип
+heap -v              — разобрать все хипы
+heap <addr> -a       — блоки и LFH-блоки построчно
 ```
 
-- Перечисляет хипы процесса без `!heap`, напрямую по структурам ntdll.
-- Источник данных — PEB: массив `ProcessHeaps` на `NumberOfHeaps` указателей
-  (то же содержимое, что `ntdll!RtlpProcessHeapsListBuffer`).
-- Адрес PEB берётся командой `? @$peb`: `host.evaluateExpression` не
-  понимает `@$`-псевдорегистры (`Expected expression at '@$peb'`).
-  `?` только вычисляет выражение и состояние отладчика не меняет.
-- Смещения полей ntdll читаются через `host.getModuleType`:
-  - `_PEB`: `NumberOfHeaps`, `MaximumNumberOfHeaps`, `ProcessHeaps`;
-  - `_HEAP`: `Signature`.
-  Если символов ntdll нет, используются значения по умолчанию
-  (x64 / x86): `NumberOfHeaps` 0xE8 / 0x88, `MaximumNumberOfHeaps`
-  0xEC / 0x8C, `ProcessHeaps` 0xF0 / 0x90, `_HEAP.Signature` 0x98 / 0x60.
-- Каждый хип проверяется по `_HEAP.Signature` == `0xEEFFEEFF`. Несовпадение
-  и нечитаемая память печатаются всегда, обход не прерывают. Ошибка
-  относится к записи, поэтому в `size` хип всё равно входит.
-- Защита от мусора в PEB: количество обрезается по `MaximumNumberOfHeaps`
-  и по твёрдому пределу `MAX_HEAPS` (0x1000), при обрезке печатается
-  `broken heap count: ...`.
-- `-v` — адрес каждого хипа; без `-v` печатается только `size:`.
-- `-n` работает как в `list`. Ошибки чтения PEB/массива завершают
-  команду с `size: 0x0 (0)`.
-- Проверено на x64 и x86 дампах: 4 и 3 хипа, все с валидной сигнатурой.
+### Источник списка хипов
 
-### Как работает GetProcessHeaps (дизасм 17763)
+1. **Связный список `ntdll!RtlpProcessHeaps`** — основной источник, начиная
+   примерно с Windows 10 2004 (проверено на 26100). Запись списка:
+   `Flink` +0, `Blink` +ptr, `Heap` +2ptr, `Flags` +3ptr; размер 0x30 (x64)
+   и 0x1C (x86). Обход идёт до возврата к голове, с защитой от циклов.
+2. **`PEB.ProcessHeaps[0 .. NumberOfHeaps-1]`** — резервный путь, если символа
+   `RtlpProcessHeaps` нет (17763) или он не резолвится.
 
-`kernel32!GetProcessHeaps` → `kernelbase!GetProcessHeaps` (просто
-`jmp qword ptr [__imp_RtlGetProcessHeaps]`) → `ntdll!RtlGetProcessHeaps`,
-который вызывает `ntdll!RtlpEnumProcessHeaps(callback, ctx, 2)`.
+Результаты объединяются и дедуплицируются по адресу.
 
-`RtlpEnumProcessHeaps` перебирает **три** источника, а не один:
+На 26100 `PEB.NumberOfHeaps` равен **1** (там только куча по умолчанию),
+а `RtlpProcessHeaps` — 30 записей; на 17763 PEB-список полный.
 
-1. `PEB->ProcessHeaps[0 .. NumberOfHeaps-1]`;
-2. `RtlpProtectedHeapsList[0 .. RtlpNumberOfProtectedHeaps-1]` (при флаге 2);
-3. `RtlpHpHeapManager.MetadataHeaps[i].Heap`, `i = 0..2`, null пропускается.
+### Чтение адресов символов
 
-Колбэк `RtlGetProcessHeapsCallback` дедупликацией не занимается — просто
-пишет в буфер и увеличивает счётчик.
+Только через `?`-выражение (`evaluateAddress`), потому что:
 
-Сейчас `heap` реализует **только первый источник**. Этого мало: PEB-список
-не является полным (см. ниже), поэтому команду нужно доработать до трёх
-источников с дедупликацией.
+- `host.evaluateExpression` не понимает `@$peb` (`Expected expression`);
+- `host.getModuleSymbolAddress` на **x86 возвращает `null`** для data-символов
+  (`RtlpProcessHeaps`, `RtlpLFHKey`), хотя `?` их резолвит.
 
-### Почему PEB-список неполный
+`?` только вычисляет выражение и состояние отладчика не меняет.
 
-`RtlCreateHeap` в конце создания вызывает
-`RtlpMoveHeapBetweenLists(heap, 0, 1, 0)`, что приводит к
-`RtlpAddHeapToUnprotectedList`:
+### Тип кучи
 
-```text
-mov eax,dword ptr [rbx+0E8h]      ; PEB.NumberOfHeaps
-mov rax,qword ptr [rbx+0F0h]      ; PEB.ProcessHeaps
-mov qword ptr [rax+rcx*8],rsi     ; ProcessHeaps[i] = heap
-inc eax / mov [rbx+0E8h],eax      ; NumberOfHeaps++
+Определяется по dword `+0x10`:
+
+- `0xFFEEFFEE` — классический `_HEAP` (`SegmentSignature`);
+- `0xDDEEDDEE` — `_SEGMENT_HEAP` (`Signature`).
+
+Тип печатается в строке хипа: `heap` или `segment`. Protected-кучи
+помечаются `! protected`.
+
+### Разбор содержимого
+
+Классический `_HEAP`:
+
+- **Сегменты**: `_HEAP.SegmentList` → `_HEAP_SEGMENT.SegmentListEntry`
+  (x64 +0x18, x86 +0x10).
+- **Блоки**: цепочка от `FirstEntry` до `LastValidEntry`.
+- **Виртуальные блоки**: `_HEAP.VirtualAllocdBlocks`.
+- **Незакоммиченные диапазоны**: `_HEAP.UCRList` (x64 +0xF0, x86 +0x8C).
+  Не `UCRSegmentList` — там список сегментов, в которых лежат дескрипторы.
+  Без пропуска UCR-диапазонов обход упирается в незакоммиченную память.
+- **LFH**: подсегменты внутри `internal`-блоков (см. ниже).
+
+### Декодирование `_HEAP_ENTRY`
+
+Восстановлено по дизасму `ntdll!RtlpWalkHeap` (26100):
+
+```asm
+mov  eax,[rbp+8]              ; первые 4 байта заголовка блока
+test [rbx+7Ch],eax            ; EncodeFlagMask & raw != 0 => блок закодирован
+xor  ax,word ptr [rbx+88h]    ; Size         ^= Encoding.Size
+xor  dx,word ptr [rbx+8Ch]    ; PreviousSize ^= Encoding.PreviousSize
+movzx eax,byte ptr [rbp+0Ah]  ; Flags
+movzx eax,byte ptr [rbp+0Fh]  ; UnusedBytes
 ```
 
-При заполнении массив переаллоцируется вдвое больше и копируется. Обратная
-операция `RtlpRemoveHeapFromUnprotectedList` удаляет элемент, **сдвигает**
-остальные и уменьшает `NumberOfHeaps`. Поэтому `NumberOfHeaps` может быть
-меньше числа живых куч: список — это массив с индексом на кучу.
+Флаги тоже кодируются: `Flags ^= Encoding.Flags` (проверено на дампах;
+без этого на x86 получались ложные `internal`-блоки).
 
-Индекс кучи в массиве — `_HEAP.ProcessHeapsListIndex` (+0xD0 в обоих
-провайдерах); у protected-куч индекс хранится в +0x1C. На дампе 17763
-у 4 куч индексы 1, 2, 3, 4 — ровно позиции в `PEB->ProcessHeaps`.
+Различия разрядностей:
 
-### Смещения для остальных источников (17763)
+| | x64 | x86 |
+|---|---|---|
+| Размер заголовка | 16 байт | 8 байт |
+| Size/Flags | +8 dword | +0 dword |
+| PreviousSize/Unused | +12 dword | +4 dword |
+| Единица размера | 16 байт | 8 байт (Granularity 8) |
 
-- `RtlpProtectedHeapsList` (символ): x64 `0x7ffb41e9fa78`, x86 `0x7765e78c`;
-  счётчик `RtlpNumberOfProtectedHeaps` — x64 `0x7ffb41ea6078`,
-  x86 `0x776614e4`. Оба символа есть в обоих провайдерах.
-- `RtlpHpHeapManager` (символ), `MetadataHeaps` внутри
-  `_RTLP_HP_HEAP_MANAGER`: +0x3090 (x64), +0x1C44 (x86); элемент
-  `_RTLP_HP_METADATA_HEAP_CTX` — 0x10 (x64) / 0x8 (x86), поле `Heap` +0.
-- `_SEGMENT_HEAP.Signature` — +0x08; у обычных куч `_HEAP.Signature`
-  0xEEFFEEFF. Проверять сигнатуру нужно по типу кучи, иначе metadata-кучи
-  будут помечены как битые.
+Занятость блока — младший бит `Flags`. Бит `0x08` помечает `internal`-блок,
+внутри которого лежат LFH-аллокации.
 
-На дампе 17763 protected-куч нет (счётчик 0), все `MetadataHeaps` — null,
-поэтому результаты PEB-обхода и `!heap -s` совпали (4 адреса).
+### LFH-блоки
+
+LFH-аллокации не входят в цепочку блоков: они размещены внутри блока
+с флагом `internal`. Раскладка (x64 / x86):
+
+| Что | x64 | x86 |
+|---|---|---|
+| Смещение подсегмента от блока | 0x10 | 0x08 |
+| Количество LFH-блоков | +0x30 | +0x1C |
+| Первый LFH-блок | +0x50 | +0x28 |
+| Байт состояния (`UnusedBytes`) | +0x0F | +0x07 |
+
+Размер LFH-блока: `(blockSize - firstOffset) / count`, округление вниз до
+гранулярности (16 на x64, 8 на x86). Формула проверена на всех подсегментах
+дампов 26100 и 17763 на обеих разрядностях.
+
+Состояние блока — байт `UnusedBytes`:
+
+- бит `0x80` — блок существует в подсегменте (иначе подсегмент здесь не
+  начинается и `internal`-блок имеет другое назначение);
+- младшие 6 бит — `UnusedBytes`; блок занят, если они не нулевые
+  (дизасм `RtlpWalkLFHBlock`: `test al,3Fh` / `je` -> свободен);
+- размер занятого блока = `blockSize - UnusedBytes`.
+
+Проверка бита `0x80` у первого блока обязательна: без неё `internal`-блоки
+другого назначения дают мусорные LFH-блоки.
+
+### Проверки целостности
+
+- `PreviousSize` каждого блока должен совпадать с `Size` предыдущего
+  (`broken prev at <addr>: got X, expected Y`).
+- Блок не должен выходить за `LastValidEntry` (`overruns segment end`).
+- Нулевой размер и повтор адреса (`loop`) прерывают обход сегмента.
+- Счётчик проблем суммируется как `integrity problems: N`.
+
+### Вывод
+
+```
+<addr>  heap
+  encoding: mask=0x100000 size=0x9c76 prev=0x5060
+  lfh key: 0x8786327c
+    segment <base>: pages=N, entries A..B
+        lfh: blockSize=0x20 blockCount=29 blockOffset=0x50
+        lfh entry <addr> index=00 busy unused=0xc
+      <addr>: busy size=0x.. prev=0x.. flags=0x.. unused=0x.. internal
+      uncommitted A..B, skipped 0x..
+  uncommitted ranges: N
+  segments: N, blocks: N (busy N, free N)
+  lfh blocks: N (busy N, free N)
+  lfh buckets: N subsegments=N blocks=N free=N
+  virtual blocks: N, uncommitted ranges: N
+```
+
+`-v` включает разбор (для всех хипов без адреса), `-a` — построчные блоки.
+
+Сверено с `!heap -a` на дампах 17763 и 26100 (x86/x64): размеры, флаги,
+занятость и адреса LFH-блоков совпадают. Разница в количестве блоков ровно
+на один — `!heap -a` показывает заголовок кучи, который не входит в цепочку.
 
 ## std::list в MSVC
 
