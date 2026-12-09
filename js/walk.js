@@ -550,7 +550,7 @@ function classifyHeap(address, offsets) {
     }
 
     if (marker === SEGMENT_MARKER) {
-        return { kind: "segment", marker: marker };
+        return { kind: "segment_heap", marker: marker };
     }
 
     return { kind: "unknown", marker: marker };
@@ -559,7 +559,7 @@ function classifyHeap(address, offsets) {
 // Признак protected-кучи, как в RtlpHeapIsProtected: у классического _HEAP
 // флаг лежит в байте +0x233, у _SEGMENT_HEAP — бит 1 word +0x1E.
 function isProtectedHeap(address, kind, offsets) {
-    if (kind === "segment") {
+    if (kind === "segment_heap") {
         var flags = host.memory.readMemoryValues(
             address.add(offsets.segmentInternalFlags), 1, 2)[0];
         var value = typeof flags === "number" ? flags : flags.getLowPart();
@@ -1136,6 +1136,12 @@ function readLfhKey() {
 }
 
 // Кодировщик заголовков: EncodeFlagMask и Encoding из _HEAP.
+// Encoding — это не размеры, а XOR-ключ, которым закодированы заголовки
+// блоков. На x64 нужные байты лежат в младших двух dword'ах по +8/+12,
+// на x86 — в единственных двух dword'ах по +0/+4.
+//
+// EncodeFlagMask — не ключ, а признак: при нулевой маске блоки не
+// кодируются, поэтому ключ считается нулевым.
 function readHeapEncoding(heap, offsets, is64) {
     try {
         var mask = readUint32(heap.add(offsets.encodeFlagMask));
@@ -1146,17 +1152,33 @@ function readHeapEncoding(heap, offsets, is64) {
             return null;
         }
 
+        var lowWord = heapValue(is64 ? words[2] : words[0]);
+        var highWord = heapValue(is64 ? words[3] : words[1]);
+
+        if (mask === 0) {
+            lowWord = 0;
+            highWord = 0;
+        }
+
         return {
             encodeFlagMask: mask,
-            size: heapValue(is64 ? words[2] : words[0]) & 0xffff,
-            previousSize: heapValue(is64 ? words[3] : words[1]) & 0xffff,
-            // Флаги кодировщика лежат в байте +2/_HEAP_ENTRY (второй dword).
-            flags: is64 ? ((heapValue(words[2]) >>> 16) & 0xff)
-                        : ((heapValue(words[0]) >>> 16) & 0xff)
+            size: lowWord & 0xffff,
+            previousSize: highWord & 0xffff,
+            flags: (lowWord >>> 16) & 0xff,
+            keyHex: "0x" + hex8(highWord) + hex8(lowWord)
         };
     } catch (error) {
         return null;
     }
+}
+
+// Восемь hex-цифр dword'а без префикса.
+function hex8(value) {
+    var text = (value >>> 0).toString(16);
+    while (text.length < 8) {
+        text = "0" + text;
+    }
+    return text;
 }
 
 // Декодирует заголовок блока.
@@ -1165,9 +1187,7 @@ function readHeapEncoding(heap, offsets, is64) {
 // x86: заголовок 8 байт (Size/Flags в +0, PreviousSize/Unused в +4),
 //      размеры в 8-байтных единицах (Granularity = 8).
 //
-// Помимо размеров кодируются и флаги: дизасм RtlpWalkHeap делает
-//   shr eax,14h / and al,[rbx+8Ah] / xor al,[rbp+0Ah]
-// то есть Flags ^= (EncodeFlagMask >> 20) & Encoding.Flags.
+// Помимо размеров кодируются и флаги: Flags ^= Encoding.Flags.
 function decodeHeapEntry(entryAddress, encoding, is64) {
     var words = host.memory.readMemoryValues(entryAddress, is64 ? 4 : 2, 4);
 
@@ -1264,7 +1284,7 @@ function findUncommittedRange(ranges, address) {
 
 // Форматирование строки вывода: "<отступ><тип> <адрес>: <детали>".
 // Отступ — один пробел на уровень вложенности: heap 0, segment 1,
-// entry 2, lfhEntry 3.
+// entry 2, lfhSubsegment 3, lfhEntry 4.
 function heapLine(level, type, addressHex, detail) {
     var text = spaces(level) + type;
 
@@ -1457,7 +1477,7 @@ function walkLfhSubsegment(block, blockSize, digits, detail, out) {
     try {
         count = readUint32(block.add(countOffset)) & 0xffff;
     } catch (error) {
-        out.emit(" lfhEntry " + toHexAddress(block, digits) +
+        out.emit("   lfhSubsegment " + toHexAddress(block, digits) +
                  ": cannot read block count");
         result.broken++;
         return result;
@@ -1482,7 +1502,7 @@ function walkLfhSubsegment(block, blockSize, digits, detail, out) {
     }
 
     if (count > 0x1000) {
-        out.emit(" lfhEntry " + toHexAddress(block, digits) +
+        out.emit("   lfhSubsegment " + toHexAddress(block, digits) +
                  ": invalid block count " + count);
         result.broken++;
         return result;
@@ -1501,7 +1521,7 @@ function walkLfhSubsegment(block, blockSize, digits, detail, out) {
         return result;
     }
 
-    out.emit(heapLine(3, "lfhEntry", toHexAddress(block, digits),
+    out.emit(heapLine(3, "lfhSubsegment", toHexAddress(block, digits),
         "blockSize=0x" + step.toString(16) +
         " blockCount=" + count +
         " blockOffset=0x" + headerOffset.toString(16)));
@@ -1517,7 +1537,7 @@ function walkLfhSubsegment(block, blockSize, digits, detail, out) {
             state = heapValue(host.memory.readMemoryValues(
                 entry.add(stateOffset), 1, 1)[0]);
         } catch (error) {
-            out.emit(" lfhEntry " + toHexAddress(entry, digits) +
+            out.emit("    lfhEntry " + toHexAddress(entry, digits) +
                      ": cannot read");
             result.broken++;
             break;
@@ -1539,7 +1559,7 @@ function walkLfhSubsegment(block, blockSize, digits, detail, out) {
         result.blocks++;
 
         if (detail) {
-            out.emit(heapLine(3, "lfhEntry", toHexAddress(entry, digits),
+            out.emit(heapLine(4, "lfhEntry", toHexAddress(entry, digits),
                 "index=" + (index < 0x10 ? "0" : "") + index.toString(16) +
                 " size=0x" + (busy ? step - unused : step).toString(16) +
                 " unused=0x" + unused.toString(16) +
@@ -1561,24 +1581,23 @@ function reportHeapContents(heap, kind, options, digits, out) {
     var is64 = getPointerSize() === 8;
     var detail = !!(options && options.verbose);
 
-    out.emit(heapLine(0, "heap", toHexAddress(heap, digits), kind));
+    // Тип печатается только для нетипичных куч: для обычной _HEAP слово
+    // "heap" в начале строки избыточно.
+    out.emit(heapLine(0, "heap", toHexAddress(heap, digits),
+        kind === "heap" ? "" : kind));
 
     var encoding = readHeapEncoding(heap, offsets, is64);
     var lfhKey = readLfhKey();
 
     out.emit(heapLine(1, "encoding", "",
-        encoding
-            ? "mask=0x" + encoding.encodeFlagMask.toString(16) +
-              " size=0x" + encoding.size.toString(16) +
-              " prev=0x" + encoding.previousSize.toString(16)
-            : "unreadable"));
+        encoding ? "xorKey=" + encoding.keyHex : "unreadable"));
 
     out.emit(heapLine(1, "lfhKey", "",
         lfhKey === null ? "unreadable" : "0x" + lfhKey.toString(16)));
 
     if (kind !== "heap") {
         out.emit(heapLine(1, "walk", "",
-            kind === "segment"
+            kind === "segment_heap"
                 ? "segment heap: walking is not implemented"
                 : "not a heap: walking is not possible"));
         return { problems: 0, lfhBlocks: 0, lfhBusy: 0, lfhFree: 0 };

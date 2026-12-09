@@ -125,13 +125,13 @@ dx @$scriptContents.cmd("heap 0x000002a852700000 -v")
 Формат вывода — один пробел на уровень вложенности:
 
 ```
-heap 000002a852700000: heap
- encoding: mask=0x100000 size=0x9c76 prev=0x5060
+heap 000002a852700000:
+ encoding: xorKey=0x00005060d6529c76
  lfhKey: 0x8786327c
  segment 000002a852700000:
  range 000002a852700740..000002a8527ff000: pages 255
   entry 000002a852702ce0: prev=0x20 size=0x410 flags=0x9 unused=0x10 busy internal
-   lfhEntry 000002a852702ce0: blockSize=0x20 blockCount=29 blockOffset=0x50
+   lfhSubsegment 000002a852702ce0: blockSize=0x20 blockCount=29 blockOffset=0x50
    lfhEntry 000002a852702d30: index=00 size=0x14 unused=0xc busy
   uncommitted 000002a852731000..000002a8527ff000: 0xce000 bytes
  stats: entries 279 (busy 262, free 17), lfh 1047 (busy 845, free 202)

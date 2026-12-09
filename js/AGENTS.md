@@ -222,21 +222,25 @@ heap <addr> -v — подробный разбор одного хипа
 Один пробел на уровень вложенности:
 
 ```
-heap <addr>: <тип>
- encoding: mask=.. size=.. prev=..
+heap <addr>:
+ encoding: xorKey=..
  lfhKey: 0x..
  segment <addr>:
  range <first>..<last>: pages N
   entry <addr>: prev=.. size=.. flags=.. unused=.. busy|free [internal]
-   lfhEntry <addr>: blockSize=.. blockCount=.. blockOffset=..
-   lfhEntry <addr>: index=.. size=.. unused=.. busy|free
+   lfhSubsegment <addr>: blockSize=.. blockCount=.. blockOffset=..
+    lfhEntry <addr>: index=.. size=.. unused=.. busy|free
   uncommitted <start>..<end>: 0x.. bytes
  stats: entries N (busy N, free N), lfh N (busy N, free N)
 problems: N
 ```
 
-Уровни: `heap` — 0, `segment`/`range`/`encoding`/`lfhKey` — 1, `entry` — 2,
-`lfhEntry` — 3.
+Тип кучи печатается только для нетипичных случаев: строка `heap <addr>:
+segment_heap` для `_SEGMENT_HEAP` или `heap <addr>: unknown`. Для обычной
+`_HEAP` тип опускается — слово `heap` уже есть в начале строки.
+
+Уровни: `heap` — 0, `segment`/`range`/`encoding`/`lfhKey`/`uncommitted`/
+`virtualBlock`/`stats` — 1, `entry` — 2, `lfhSubsegment` — 3, `lfhEntry` — 4.
 
 ### Источник списка хипов
 
@@ -269,7 +273,7 @@ problems: N
 - `0xFFEEFFEE` — классический `_HEAP` (`SegmentSignature`);
 - `0xDDEEDDEE` — `_SEGMENT_HEAP` (`Signature`).
 
-Печатается как `heap` или `segment`. `_SEGMENT_HEAP` распознаётся, но внутрь
+Печатается как `heap` или `segment_heap`. `_SEGMENT_HEAP` распознаётся, но внутрь
 не обходится (на проверенных дампах таких куч нет). Protected-кучи
 помечаются `protected`.
 
@@ -287,6 +291,11 @@ problems: N
 - **LFH**: подсегменты внутри `internal`-блоков (см. ниже).
 
 ### Декодирование `_HEAP_ENTRY`
+
+`_HEAP.Encoding` — это не размеры, а **XOR-ключ** (8 байт), которым
+закодированы служебные поля заголовков блоков. В выводе он печатается
+целиком как `xorKey`. Если `_HEAP.EncodeFlagMask` равен нулю, блоки в этом
+хипе не кодируются и ключ считается нулевым (`xorKey=0x0000000000000000`).
 
 Восстановлено по дизасму `ntdll!RtlpWalkHeap` (26100):
 
