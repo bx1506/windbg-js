@@ -399,6 +399,8 @@ var SEGMENT_MARKER = 0xddeebdee;
 var MAX_HEAPS = 0x1000;
 
 // Читает Uint4B. Значение помещается в Number, поэтому приведение безопасно.
+// Приведение к беззнаковому обязательно: провайдер отдаёт dword как знаковый,
+// и поля вроде Signature иначе приходят отрицательными.
 function readUint32(address) {
     var values = host.memory.readMemoryValues(address, 1, 4);
 
@@ -407,7 +409,7 @@ function readUint32(address) {
     }
 
     var value = values[0];
-    return typeof value === "number" ? value : value.getLowPart();
+    return (typeof value === "number" ? value : value.getLowPart()) >>> 0;
 }
 
 // Читает указатель и нормализует в Int64 (на x86 приходит Number).
@@ -1059,7 +1061,22 @@ function getHeapWalkOffsets(pointerSize) {
         lfhFull: x64 ? 0x028 : 0x01c,
         lfhBlockSize: x64 ? 0x028 : 0x01c,
         lfhFreeCount: x64 ? 0x020 : 0x014,
-        lfhBlockCount: x64 ? 0x022 : 0x016
+        lfhBlockCount: x64 ? 0x022 : 0x016,
+
+        // _HEAP_USERDATA_HEADER — заголовок данных внутренней LFH-записи.
+        // SubSegment (+0) указывает на дескриптор подсегмента, Signature — метка
+        // LFH (0xF0E0D0C0), EncodedOffsets — закодированное смещение первого
+        // блока (RtlpGetFirstBlockAddress).
+        udhSubSegment: 0x000,
+        udhSignature: x64 ? 0x014 : 0x00c,
+        udhEncodedOffsets: x64 ? 0x018 : 0x010,
+
+        // _HEAP_SUBSEGMENT — дескриптор подсегмента: BlockSize в гранулах,
+        // Flags (младшие 2 бита — крупный резерв, RtlpGetReservedBlockSize)
+        // и BlockCount.
+        subBlockSize: x64 ? 0x024 : 0x014,
+        subFlags: x64 ? 0x026 : 0x016,
+        subBlockCount: x64 ? 0x028 : 0x018
     };
 
     function useField(type, field, name) {
@@ -1116,6 +1133,24 @@ function getHeapWalkOffsets(pointerSize) {
         // символов ntdll нет — остаются значения по умолчанию
     }
 
+    try {
+        var udhType = host.getModuleType("ntdll", "_HEAP_USERDATA_HEADER");
+        useField(udhType, "SubSegment", "udhSubSegment");
+        useField(udhType, "Signature", "udhSignature");
+        useField(udhType, "EncodedOffsets", "udhEncodedOffsets");
+    } catch (error) {
+        // символов ntdll нет — остаются значения по умолчанию
+    }
+
+    try {
+        var subType = host.getModuleType("ntdll", "_HEAP_SUBSEGMENT");
+        useField(subType, "BlockSize", "subBlockSize");
+        useField(subType, "Flags", "subFlags");
+        useField(subType, "BlockCount", "subBlockCount");
+    } catch (error) {
+        // символов ntdll нет — остаются значения по умолчанию
+    }
+
     return offsets;
 }
 
@@ -1164,6 +1199,10 @@ function readHeapEncoding(heap, offsets, is64) {
             size: lowWord & 0xffff,
             previousSize: highWord & 0xffff,
             flags: (lowWord >>> 16) & 0xff,
+            // Младшая и старшая половины ключа по отдельности: на x64
+            // компакт-заголовок записи (+8) кодируется старшей половиной.
+            lowKey: lowWord >>> 0,
+            highKey: highWord >>> 0,
             keyHex: hex8(highWord) + hex8(lowWord)
         };
     } catch (error) {
@@ -1187,6 +1226,8 @@ function hex8(value) {
 //      размеры в 8-байтных единицах (Granularity = 8).
 //
 // Помимо размеров кодируются и флаги: Flags ^= Encoding.Flags.
+// SmallTagIndex — контрольная сумма заголовка: sizeLo ^ sizeHi ^ Flags
+// (RtlpValidateHeapEntry).
 function decodeHeapEntry(entryAddress, encoding, is64) {
     var words = host.memory.readMemoryValues(entryAddress, is64 ? 4 : 2, 4);
 
@@ -1200,14 +1241,24 @@ function decodeHeapEntry(entryAddress, encoding, is64) {
     var unit = is64 ? 16 : 8;
     var sizeUnits = raw & 0xffff;
     var flags = (raw >>> 16) & 0xff;
+    var tag = (raw >>> 24) & 0xff;
     var prevUnits = tail & 0xffff;
     var unused = (tail >>> 24) & 0xff;
+    var encoded = false;
 
     if (encoding && (raw & encoding.encodeFlagMask) !== 0) {
+        encoded = true;
         sizeUnits = (sizeUnits ^ encoding.size) & 0xffff;
         prevUnits = (prevUnits ^ encoding.previousSize) & 0xffff;
         flags = (flags ^ encoding.flags) & 0xff;
+        // Ключ покрывает весь dword, поэтому SmallTagIndex тоже кодируется.
+        tag = (tag ^ (encoding.lowKey >>> 24)) & 0xff;
     }
+
+    // SmallTagIndex == sizeLo ^ sizeHi ^ Flags (RtlpValidateHeapEntry).
+    // При нулевой маске блоки не кодируются и проверка не применяется.
+    var checksumOk = !encoded ||
+        (((sizeUnits & 0xff) ^ ((sizeUnits >>> 8) & 0xff) ^ flags) & 0xff) === tag;
 
     return {
         size: sizeUnits * unit,
@@ -1215,7 +1266,8 @@ function decodeHeapEntry(entryAddress, encoding, is64) {
         flags: flags,
         unused: unused,
         busy: (flags & 1) !== 0,
-        lfh: (unused & 0x80) !== 0
+        lfh: (unused & 0x80) !== 0,
+        checksumOk: checksumOk
     };
 }
 
@@ -1322,8 +1374,8 @@ function heapLine(level, type, addressHex, detail) {
 
 // Обход цепочки блоков одного сегмента.
 // Пишет строки "entry" и вложенные "lfhEntry", копит статистику.
-function walkSegmentEntries(segment, offsets, encoding, ranges, detail, digits,
-                            out) {
+function walkSegmentEntries(segment, offsets, encoding, ranges, heap, lfhKey,
+                            detail, digits, out) {
     var stats = { blocks: 0, busy: 0, free: 0, broken: 0,
                   lfhBlocks: 0, lfhBusy: 0, lfhFree: 0 };
     var is64 = getPointerSize() === 8;
@@ -1408,6 +1460,15 @@ function walkSegmentEntries(segment, offsets, encoding, ranges, detail, digits,
             stats.broken++;
         }
 
+        // Контрольная сумма заголовка: SmallTagIndex == sizeLo ^ sizeHi ^ Flags.
+        if (!decoded.checksumOk) {
+            out.error(" entry " + toHexAddress(current, digits) +
+                      ": broken checksum, size=0x" +
+                      hexField(5, decoded.size) +
+                      " flags=" + hexField(2, decoded.flags));
+            stats.broken++;
+        }
+
         var next = current.add(decoded.size);
 
         if (compareAddress(next, last) > 0) {
@@ -1437,7 +1498,7 @@ function walkSegmentEntries(segment, offsets, encoding, ranges, detail, digits,
         // LFH-аллокации лежат внутри internal-блока.
         if (isLfhInternalBlock(decoded)) {
             var lfhStats = walkLfhSubsegment(
-                current, decoded.size, decoded.unused, digits, detail, out);
+                current, decoded.size, heap, lfhKey, digits, detail, out);
 
             stats.lfhBlocks += lfhStats.blocks;
             stats.lfhBusy += lfhStats.busy;
@@ -1472,81 +1533,140 @@ function toHexAddress(value, digits) {
 // LFH-блоки внутри "internal"-блока.
 //
 // LFH-аллокации не входят в цепочку блоков: они размещены внутри блока
-// с флагом 0x08 (internal). Раскладка:
+// с флагом 0x08 (internal). Сразу за заголовком записи идёт
+// _HEAP_USERDATA_HEADER, за ним — блоки.
 //
-//   x64: подсегмент +0x10, количество +0x30, первый блок +0x50,
-//        байт состояния +0x0F;
-//   x86: подсегмент +0x08, количество +0x1C, первый блок +0x28,
-//        байт состояния +0x07.
+// Всё, что относится к подсегменту, читается из полей, а не выводится из
+// размеров: так это делает ntdll (RtlpWalkLFHBlock, RtlpGetFirstBlockAddress,
+// RtlpGetReservedBlockSize).
 //
-// Размер LFH-блока: (blockSize - firstOffset) / count с округлением вниз
-// до гранулярности кучи (16 на x64, 8 на x86). Проверено на всех
-// подсегментах дампов 17763 и 26100 обеих разрядностей.
-//
-// Состояние: бит 0x80 — блок существует; младшие 6 бит — UnusedBytes,
-// блок занят, если они не нулевые. Размер занятого блока = blockSize -
-// UnusedBytes.
+// Состояние: бит 0x80 — блок существует; младшие 6 бит — UnusedBytes
+// (бит 0x40 — отдельный флаг, в UnusedBytes не входит); блок занят, если
+// UnusedBytes не нулевые. Размер занятого блока = blockSize - UnusedBytes.
 var LFH_INTERNAL_FLAG = 0x08;
 
+// Метка LFH-подсегмента в _HEAP_USERDATA_HEADER.Signature.
+var LFH_SIGNATURE = 0xf0e0d0c0;
+
+// LFH-обёртка — занятая запись с флагом 0x08. Флаг сам по себе не признак:
+// у свободной записи он означает декоммиченные страницы.
 function isLfhInternalBlock(decoded) {
-    return (decoded.flags & LFH_INTERNAL_FLAG) !== 0;
+    return decoded.busy && (decoded.flags & LFH_INTERNAL_FLAG) !== 0;
 }
 
-// Смещение первого LFH-блока внутри "internal"-блока.
-//
-// Первый блок идёт сразу за _HEAP_LFH_SUBSEGMENT, у которой последнее поле —
-// BlockBitmap: [1] Uint32 на x86 и [1] Uint64 на x64. Его фактический размер
-// растёт с числом блоков, поэтому смещение первого блока не константа:
-//
-//   x86: 0x24 + 4 * ceil(count / 32), вверх до 8;
-//   x64: 0x48 + 8 * ceil(count / 64), вверх до 16.
-//
-// При count <= 32 (x86) и <= 64 (x64) получаются привычные 0x28 и 0x50.
-// На 17763 x86 подсегменты с 35 блоками начинаются с 0x30 — их старый
-// фиксированный 0x28 давал сдвиг на блок и отрицательный size.
-function lfhHeaderOffset(x64, count) {
-    var base = x64 ? 0x48 : 0x24;
-    var wordBits = x64 ? 64 : 32;
-    var wordBytes = wordBits / 8;
-    var granularity = x64 ? 16 : 8;
-    var bitmap = Math.ceil(count / wordBits) * wordBytes;
+// Смещение первого LFH-блока от _HEAP_USERDATA_HEADER (RtlpGetFirstBlockAddress):
+//   FirstAllocationOffset = LFHKey ^ (UDH & 0xffff) ^ EncodedOffsets, все 16 бит.
+function lfhFirstOffset(udh, offsets) {
+    var encoded = readUint32(udh.add(offsets.udhEncodedOffsets));
+    var key = readLfhKey();
+    var low = udh.getLowPart() & 0xffff;
 
-    return Math.ceil((base + bitmap) / granularity) * granularity;
+    if (key === null || key === undefined) {
+        return null;
+    }
+
+    return ((key ^ low ^ encoded) & 0xffff);
 }
 
-function walkLfhSubsegment(block, blockSize, blockUnused, digits, detail, out) {
-    var result = { blocks: 0, busy: 0, free: 0, broken: 0 };
-    var x64 = getPointerSize() === 8;
-    var countOffset = x64 ? 0x30 : 0x1c;
-    var stateOffset = x64 ? 0x0f : 0x07;
-    var count;
+// Размер LFH-блока в байтах (RtlpGetReservedBlockSize). BlockSize хранится
+// в гранулах; младшие 2 бита Flags означают крупный резерв, у которого блок
+// выравнивается по странице.
+function lfhBlockSize(sub, offsets, granularity) {
+    var units = readUint32(sub.add(offsets.subBlockSize)) & 0xffff;
+    var flags;
 
     try {
-        count = readUint32(block.add(countOffset)) & 0xffff;
+        flags = readUint32(sub.add(offsets.subFlags)) & 0xffff;
+    } catch (error) {
+        flags = 0;
+    }
+
+    if ((flags & 3) === 0) {
+        return units * granularity;
+    }
+
+    var page = 0x1000;
+    var scaled = ((units + 0x100) * granularity) & ~(page - 1);
+
+    return Math.floor((scaled + page) / granularity) * granularity;
+}
+
+// Проверка контрольной суммы блока LFH (RtlpWalkLFHBlock):
+//   (addr >> 4) ^ codeword ^ heap ^ LFHKey, младшие 16 бит должны быть нулём.
+// На x86 сдвиг 3 и codeword в начале блока; на x64 сдвиг 4 и codeword на +8.
+function lfhChecksumOk(entry, heap, key, is64) {
+    if (key === null || key === undefined) {
+        return true;
+    }
+
+    var codeword = readUint32(is64 ? entry.add(8) : entry);
+
+    if (codeword === null) {
+        return false;
+    }
+
+    var shift = is64 ? 4 : 3;
+    var address = entry.getLowPart() >>> shift;
+    var value = (address ^ codeword ^ (heap.getLowPart() >>> 0) ^ key) & 0xffff;
+
+    return value === 0;
+}
+
+function walkLfhSubsegment(block, blockSize, heap, key, digits, detail, out) {
+    var result = { blocks: 0, busy: 0, free: 0, broken: 0 };
+    var is64 = getPointerSize() === 8;
+    var offsets = getHeapWalkOffsets(getPointerSize());
+    var granularity = is64 ? 0x10 : 0x08;
+    var stateOffset = is64 ? 0x0f : 0x07;
+    var udh = block.add(granularity);
+
+    // Признак подсегмента — сигнатура в _HEAP_USERDATA_HEADER.
+    var signature;
+
+    try {
+        signature = readUint32(udh.add(offsets.udhSignature));
+    } catch (error) {
+        return result;
+    }
+
+    if (signature !== LFH_SIGNATURE) {
+        return result;
+    }
+
+    var sub;
+
+    try {
+        sub = readPointerAt(udh.add(offsets.udhSubSegment));
     } catch (error) {
         out.error("   lfhSubsegment " + toHexAddress(block, digits) +
-                  ": cannot read block count");
+                  ": cannot read subsegment pointer");
+        result.broken++;
+        return result;
+    }
+
+    if (isNullAddress(sub)) {
+        out.error("   lfhSubsegment " + toHexAddress(block, digits) +
+                  ": subsegment pointer is NULL");
+        result.broken++;
+        return result;
+    }
+
+    var count;
+    var step;
+    var first;
+
+    try {
+        count = readUint32(sub.add(offsets.subBlockCount)) & 0xffff;
+        step = lfhBlockSize(sub, offsets, granularity);
+        first = lfhFirstOffset(udh, offsets);
+    } catch (error) {
+        out.error("   lfhSubsegment " + toHexAddress(block, digits) +
+                  ": cannot read subsegment");
         result.broken++;
         return result;
     }
 
     if (count === 0) {
-        return result;
-    }
-
-    var headerOffset = lfhHeaderOffset(x64, count);
-
-    var firstState;
-
-    try {
-        firstState = heapValue(host.memory.readMemoryValues(
-            block.add(headerOffset).add(stateOffset), 1, 1)[0]);
-    } catch (error) {
-        return result;
-    }
-
-    // Настоящий подсегмент начинается с блока, у которого выставлен 0x80.
-    if ((firstState & 0x80) === 0) {
         return result;
     }
 
@@ -1557,21 +1677,28 @@ function walkLfhSubsegment(block, blockSize, blockUnused, digits, detail, out) {
         return result;
     }
 
-    var granularity = x64 ? 0x10 : 0x08;
-    // Доступный объём сетки. Проверено сверкой с !heap -x: на x64 из него
-    // вычитается UnusedBytes самого "internal"-блока, на x86 — нет.
-    // Без вычитания на x64 шаг завышается на грануляцию.
-    var available = x64
-        ? blockSize - headerOffset - blockUnused
-        : blockSize - headerOffset;
-
-    if (available < granularity) {
+    if (first === null) {
+        out.error("   lfhSubsegment " + toHexAddress(block, digits) +
+                  ": LFH key is unreadable, block offset unknown");
+        result.broken++;
         return result;
     }
 
-    var step = Math.floor(available / count / granularity) * granularity;
-
     if (step < granularity) {
+        return result;
+    }
+
+    var headerOffset = first + granularity;
+    var used = headerOffset + step * count;
+
+    // Сетка блоков должна помещаться в саму запись (в ntdll это отдельная
+    // проверка индекса против BlockCount).
+    if (used > blockSize) {
+        out.error("   lfhSubsegment " + toHexAddress(block, digits) +
+                  ": blockSize " + hexField(5, step) +
+                  " x blockCount " + hexField(4, count) +
+                  " overruns entry by 0x" + (used - blockSize).toString(16));
+        result.broken++;
         return result;
     }
 
@@ -1583,10 +1710,9 @@ function walkLfhSubsegment(block, blockSize, blockUnused, digits, detail, out) {
     }
 
     var entry = block.add(headerOffset);
-    var end = block.add(blockSize);
     var index = 0;
 
-    while (compareAddress(entry, end) < 0 && index < count) {
+    while (index < count) {
         var state;
 
         try {
@@ -1600,6 +1726,28 @@ function walkLfhSubsegment(block, blockSize, blockUnused, digits, detail, out) {
         }
 
         if ((state & 0x80) === 0) {
+            out.error("    lfhEntry " + toHexAddress(entry, digits) +
+                      ": state " + hexField(2, state) +
+                      ": block does not exist");
+            result.broken++;
+            break;
+        }
+
+        // Индекс блока в слове состояния (младшие 16 бит state >> 8).
+        var stored = (heapValue(host.memory.readMemoryValues(
+            entry.add(is64 ? 13 : 5), 1, 2)[0]) >>> 0) & 0xffff;
+
+        if (stored !== index) {
+            out.error("    lfhEntry " + toHexAddress(entry, digits) +
+                      ": index " + hexField(3, index) +
+                      ", stored " + hexField(3, stored));
+            result.broken++;
+        }
+
+        if (!lfhChecksumOk(entry, heap, key, is64)) {
+            out.error("    lfhEntry " + toHexAddress(entry, digits) +
+                      ": checksum mismatch");
+            result.broken++;
             break;
         }
 
@@ -1682,7 +1830,8 @@ function reportHeapContents(heap, kind, options, digits, out) {
 
     for (var i = 0; i < segments.length; i++) {
         var stats = walkSegmentEntries(
-            segments[i], offsets, encoding, ranges, detail, digits, out);
+            segments[i], offsets, encoding, ranges, heap, lfhKey,
+            detail, digits, out);
 
         total.blocks += stats.blocks;
         total.busy += stats.busy;
