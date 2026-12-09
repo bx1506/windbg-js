@@ -231,6 +231,7 @@ heap <addr>:
   entry <addr>: prev=00740 size=00050 flags=01 unused=14 busy
    lfhSubsegment <addr>: blockSize=00020 blockCount=001d blockOffset=50
     lfhEntry <addr>: index=000 size=00014 unused=0c busy
+    tail <addr>: 0000000000000020 bytes
   uncommitted <start>..<end>: 0xce000 bytes
  stats: entries N (busy N, free N), lfh N (busy N, free N)
 problems: N
@@ -269,7 +270,13 @@ segment_heap` для `_SEGMENT_HEAP` или `heap <addr>: unknown`. Для об�
 `_HEAP` тип опускается — слово `heap` уже есть в начале строки.
 
 Уровни: `heap` — 0, `segment`/`range`/`encoding`/`lfhKey`/`uncommitted`/
-`virtualBlock`/`stats` — 1, `entry` — 2, `lfhSubsegment` — 3, `lfhEntry` — 4.
+`virtualBlock`/`stats` — 1, `entry` — 2, `lfhSubsegment` — 3, `lfhEntry` и
+`tail` — 4.
+
+`tail` — остаток `internal`-блока после последнего LFH-блока:
+`blockSize - (blockOffset + blockSize блока * blockCount)`. Это обычный
+паддинг, а не ошибка; строка печатается только при полном обходе сетки —
+после ошибки остаток недостоверен и не описывается.
 
 ### Источник списка хипов
 
@@ -413,6 +420,42 @@ LFH-обёртка — только **занятая** запись с флаг�
 Индекс блока в слове состояния (`(state >> 8) & 0xffff`) должен совпадать
 с порядковым номером — это младшие 16 бит по смещению `+0x0D` (x64) и
 `+0x05` (x86).
+
+### Сверка UDH и дескриптора
+
+`_HEAP_USERDATA_HEADER` и `_HEAP_SUBSEGMENT` ссылаются друг на друга и
+дублируют часть сведений. Сверяется:
+
+- `SubSegment.UserBlocks` указывает обратно на свой UDH;
+- `BusyBitmap.SizeOfBitMap` (число битов) равен `BlockCount`;
+- бит занятости в `BusyBitmap` совпадает с состоянием блока
+  (`state & 0x3F != 0`). Бит = 1 означает занятый блок.
+
+`BusyBitmap` вложен в UDH: `SizeOfBitMap` на `+0x20` (x64) / `+0x14` (x86),
+`Buffer` на `+0x28` / `+0x18`, сами биты — в `BitmapData` сразу за
+заголовком. `SizeIndex` в UDH и в дескрипторе — **разные по смыслу поля**
+(10 и 1 на одном подсегменте), их сверять нельзя.
+
+Слова битмапа — **64-битные на обеих разрядностях**:
+
+```asm
+; RtlpLowFragHeapAllocFromContext
+tzcnt rcx,rax
+and   ecx,3Fh          ; индекс внутри слова, 0..63
+bts   r8,rax           ; установка бита в qword
+mov   [r9],r8          ; запись целого qword
+...
+sar   r9,3             ; байтовое смещение
+shl   r9d,6            ; * 64 — номер первого бита слова
+```
+
+`RtlpInitializeLfhBitmapData` обнуляет `(SizeOfBitMap + 0x3F) >> 6` qword'ов
+и в последнем слове выставляет единицы за пределами `BlockCount`, чтобы
+поиск свободного места не вышел за сетку.
+
+Бит читается как `bit = index % 64`, слово `index / 64`. На x86 это тоже
+64-битные слова, поэтому 32-битное чтение даёт неверный результат уже
+начиная с 33-го блока.
 
 ### Проверки целостности
 

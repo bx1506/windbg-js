@@ -1070,13 +1070,18 @@ function getHeapWalkOffsets(pointerSize) {
         udhSubSegment: 0x000,
         udhSignature: x64 ? 0x014 : 0x00c,
         udhEncodedOffsets: x64 ? 0x018 : 0x010,
+        // BusyBitmap — _RTL_BITMAP_EX (x64) / _RTL_BITMAP (x86):
+        // SizeOfBitMap и Buffer, биты лежат в BitmapData за заголовком.
+        udhBitmapSize: x64 ? 0x020 : 0x014,
+        udhBitmapBuffer: x64 ? 0x028 : 0x018,
 
         // _HEAP_SUBSEGMENT — дескриптор подсегмента: BlockSize в гранулах,
         // Flags (младшие 2 бита — крупный резерв, RtlpGetReservedBlockSize)
         // и BlockCount.
         subBlockSize: x64 ? 0x024 : 0x014,
         subFlags: x64 ? 0x026 : 0x016,
-        subBlockCount: x64 ? 0x028 : 0x018
+        subBlockCount: x64 ? 0x028 : 0x018,
+        subUserBlocks: x64 ? 0x008 : 0x004
     };
 
     function useField(type, field, name) {
@@ -1147,9 +1152,15 @@ function getHeapWalkOffsets(pointerSize) {
         useField(subType, "BlockSize", "subBlockSize");
         useField(subType, "Flags", "subFlags");
         useField(subType, "BlockCount", "subBlockCount");
+        useField(subType, "UserBlocks", "subUserBlocks");
     } catch (error) {
         // символов ntdll нет — остаются значения по умолчанию
     }
+
+    // BusyBitmap вложен в _HEAP_USERDATA_HEADER: смещения udhBitmapSize и
+    // udhBitmapBuffer уже заданы от начала UDH, а тип _RTL_BITMAP_EX даёт
+    // смещения от начала самого битмапа. Подстановка через useField здесь
+    // не годится.
 
     return offsets;
 }
@@ -1612,6 +1623,21 @@ function lfhChecksumOk(entry, heap, key, is64) {
     return value === 0;
 }
 
+// Бит занятости в BusyBitmap. Слова — 64-битные на обеих разрядностях:
+// RtlpLowFragHeapAllocFromContext считает слово как index >> 6 и ставит бит
+// командой bts над qword. Значение читается двумя dword'ами, чтобы не
+// зависеть от того, как провайдер отдаёт 8 байт.
+function lfhBitmapBit(buffer, index) {
+    var word = buffer.add(Math.floor(index / 64) * 8);
+    var low = readUint32(word);
+    var high = readUint32(word.add(4));
+    var bit = index % 64;
+
+    return bit < 32
+        ? (low >>> bit) & 1
+        : (high >>> (bit - 32)) & 1;
+}
+
 function walkLfhSubsegment(block, blockSize, heap, key, digits, detail, out) {
     var result = { blocks: 0, busy: 0, free: 0, broken: 0 };
     var is64 = getPointerSize() === 8;
@@ -1709,8 +1735,39 @@ function walkLfhSubsegment(block, blockSize, heap, key, digits, detail, out) {
             " blockOffset=" + hexField(2, headerOffset)));
     }
 
+    // Сверка связанных полей UDH и дескриптора: ntdll ведёт их согласованно.
+    var bitmapSize = readUint32(udh.add(offsets.udhBitmapSize));
+    var bitmapBuffer = readPointerAt(udh.add(offsets.udhBitmapBuffer));
+    var userBlocks = readPointerAt(sub.add(offsets.subUserBlocks));
+
+    if (bitmapSize !== count) {
+        out.error("   lfhSubsegment " + toHexAddress(block, digits) +
+                  ": BusyBitmap.SizeOfBitMap " + bitmapSize +
+                  " differs from BlockCount " + count);
+        result.broken++;
+    }
+
+    if (compareAddress(userBlocks, udh) !== 0) {
+        out.error("   lfhSubsegment " + toHexAddress(block, digits) +
+                  ": SubSegment.UserBlocks points to " +
+                  toHexAddress(userBlocks, digits) +
+                  ", expected " + toHexAddress(udh, digits));
+        result.broken++;
+    }
+
+    // Слова битмапа — 64-битные (RtlpLowFragHeapAllocFromContext: shl N,6 и
+    // bts qword) на обеих разрядностях.
+    var bitmapOk = !isNullAddress(bitmapBuffer) || count === 0;
+
+    if (isNullAddress(bitmapBuffer) && count > 0) {
+        out.error("   lfhSubsegment " + toHexAddress(block, digits) +
+                  ": BusyBitmap.Buffer is NULL");
+        result.broken++;
+    }
+
     var entry = block.add(headerOffset);
     var index = 0;
+    var failed = false;
 
     while (index < count) {
         var state;
@@ -1722,6 +1779,7 @@ function walkLfhSubsegment(block, blockSize, heap, key, digits, detail, out) {
             out.error("    lfhEntry " + toHexAddress(entry, digits) +
                       ": cannot read");
             result.broken++;
+            failed = true;
             break;
         }
 
@@ -1730,6 +1788,7 @@ function walkLfhSubsegment(block, blockSize, heap, key, digits, detail, out) {
                       ": state " + hexField(2, state) +
                       ": block does not exist");
             result.broken++;
+            failed = true;
             break;
         }
 
@@ -1748,11 +1807,24 @@ function walkLfhSubsegment(block, blockSize, heap, key, digits, detail, out) {
             out.error("    lfhEntry " + toHexAddress(entry, digits) +
                       ": checksum mismatch");
             result.broken++;
+            failed = true;
             break;
         }
 
         var unused = state & 0x3f;
         var busy = unused !== 0;
+
+        // Сверка с BusyBitmap: бит занятости должен совпадать с состоянием.
+        // Слова 64-битные, бит = 1 означает занятый блок.
+        var bitmapBusy = lfhBitmapBit(bitmapBuffer, index) !== 0;
+
+        if (bitmapOk && bitmapBusy !== busy) {
+            out.error("    lfhEntry " + toHexAddress(entry, digits) +
+                      ": BusyBitmap says " +
+                      (bitmapBusy ? "busy" : "free") +
+                      ", state says " + (busy ? "busy" : "free"));
+            result.broken++;
+        }
 
         if (busy) {
             result.busy++;
@@ -1772,6 +1844,17 @@ function walkLfhSubsegment(block, blockSize, heap, key, digits, detail, out) {
 
         entry = entry.add(step);
         index++;
+    }
+
+    // За последним блоком сетки могут остаться байты — обычный паддинг
+    // подсегмента. После ошибки остаток не описывается: сетка недостоверна.
+    if (!failed && index === count) {
+        var tail = blockSize - (headerOffset + step * count);
+
+        if (tail > 0) {
+            out.emit(heapLine(4, "tail", toHexAddress(entry, digits),
+                hexField(digits, tail) + " bytes"));
+        }
     }
 
     return result;
