@@ -150,6 +150,34 @@ void fill_heap(HANDLE heap) {
     }
 }
 
+// Выделения больше _HEAP.VirtualMemoryThreshold идут мимо сегментов, через
+// VirtualAlloc, и попадают в список _HEAP.VirtualAllocdBlocks.
+// Порог хранится в гранулах: RtlpAllocateHeap делает
+//   cmp <размер в гранулах>, [_HEAP+VirtualMemoryThreshold]
+//   ja  -> ветка VirtualAlloc
+// то есть равенство порогу ещё идёт в сегмент. Значения на проверенных
+// сборках: x64 0xFF00 * 16 = 0xFF000, x86 0xFE00 * 8 = 0x7F000.
+// Размеры взяты заведомо больше обоих порогов; 0x180000 не кратен странице
+// после вычета заголовка, поэтому в записи остаётся хвост.
+constexpr std::size_t kVirtualBlockSizes[] = {0x100000, 0x180000};
+
+// Блоки не освобождаются: после HeapFree виртуальный блок уходит из списка
+// и в дампе его не будет.
+std::vector<void*> fill_virtual_blocks(HANDLE heap) {
+    std::vector<void*> blocks;
+
+    for (std::size_t size : kVirtualBlockSizes) {
+        void* block = HeapAlloc(heap, 0, size);
+        if (block == nullptr) {
+            throw std::runtime_error("HeapAlloc(virtual) failed, error " +
+                                     std::to_string(GetLastError()));
+        }
+        blocks.push_back(block);
+    }
+
+    return blocks;
+}
+
 // Создаёт дополнительную кучу и наполняет её.
 HANDLE create_heap(DWORD flags, SIZE_T reserve, SIZE_T commit) {
     const HANDLE heap = HeapCreate(flags, reserve, commit);
@@ -220,6 +248,10 @@ int wmain() {
         // Куча с собственным reserve/commit: другой размер сегмента.
         const HANDLE reserving_heap = create_heap(0, 0x100000, 0x10000);
 
+        // Крупные выделения: уходят в _HEAP.VirtualAllocdBlocks, а не в сегменты.
+        const std::vector<void*> virtual_blocks =
+            fill_virtual_blocks(reserving_heap);
+
         // Пакет однотипных куч: расширяет PEB.ProcessHeaps за 16 элементов.
         std::vector<HANDLE> extra_heaps;
         extra_heaps.reserve(kExtraHeapCount);
@@ -238,6 +270,7 @@ int wmain() {
                    << describe_heap(exceptions_heap) << L'\n';
         std::wcout << L"LFH heap: " << describe_heap(lfh_heap) << L'\n';
         std::wcout << L"reserving heap: " << describe_heap(reserving_heap) << L'\n';
+        std::wcout << L"virtual blocks: " << virtual_blocks.size() << L'\n';
         std::wcout << L"extra heaps: " << extra_heaps.size() << L'\n';
 
         const auto dump_path =
