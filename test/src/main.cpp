@@ -3,7 +3,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
 #include <iostream>
 #include <list>
 #include <map>
@@ -86,7 +85,40 @@ std::wstring make_dump_file_name() {
            std::to_wstring(GetCurrentProcessId()) + L".dmp";
 }
 
-void write_minidump(const std::filesystem::path& path) {
+// Текущий каталог через WinAPI: std::filesystem требует C++17 и не работает
+// на XP, где нужный тулчейн его не поддерживает.
+std::wstring current_directory() {
+    DWORD size = GetCurrentDirectoryW(0, nullptr);
+
+    if (size == 0) {
+        throw std::runtime_error("GetCurrentDirectoryW failed, error " +
+                                 std::to_string(GetLastError()));
+    }
+
+    std::vector<WCHAR> buffer(size);
+    const DWORD written = GetCurrentDirectoryW(size, buffer.data());
+
+    if (written == 0 || written >= size) {
+        throw std::runtime_error("GetCurrentDirectoryW failed, error " +
+                                 std::to_string(GetLastError()));
+    }
+
+    return std::wstring(buffer.data(), written);
+}
+
+// Склеивает каталог и имя файла, не добавляя лишний разделитель.
+std::wstring join_path(const std::wstring& directory, const std::wstring& name) {
+    if (directory.empty()) {
+        return name;
+    }
+
+    const wchar_t last = directory[directory.size() - 1];
+    const bool separator = last == L'\\' || last == L'/';
+
+    return separator ? directory + name : directory + L"\\" + name;
+}
+
+void write_minidump(const std::wstring& path) {
     const HANDLE file = CreateFileW(
         path.c_str(),
         GENERIC_WRITE,
@@ -119,6 +151,18 @@ void write_minidump(const std::filesystem::path& path) {
     }
 }
 
+// Количество блоков одного размера: 60 даёт несколько LFH-подсегментов
+// (в подсегмент влезает до 64 блоков, при 60 часть уходит в следующий).
+constexpr std::uint32_t kUniformCount = 60;
+
+// Размер блока в LFH-диапазоне (0x40..0x4000), кратен гранулярности.
+constexpr std::size_t kUniformSize = 0x80;
+
+// Блоки среднего размера: сами по себе не LFH, но вместе с uniform
+// переполняют 64-килобайтный резерв и вызывают новый сегмент.
+constexpr std::uint32_t kMediumCount = 40;
+constexpr std::size_t kMediumSize = 0x2000;
+
 // Наполняет кучу блоками разных размеров, чтобы появились сегменты
 // и задействовались разные пути выделения.
 void fill_heap(HANDLE heap) {
@@ -145,10 +189,113 @@ void fill_heap(HANDLE heap) {
     }
     blocks.push_back(large);
 
+    // Набор одинаковых блоков: каждый второй освобождается, поэтому в
+    // подсегментах гарантированно есть и занятые, и свободные блоки.
+    // Освобождённые не трогаются повторно в общем цикле ниже.
+    std::vector<void*> uniform;
+
+    for (std::uint32_t i = 0; i < kUniformCount; ++i) {
+        void* block = HeapAlloc(heap, 0, kUniformSize);
+        if (block == nullptr) {
+            throw std::runtime_error("HeapAlloc(uniform) failed, error " +
+                                     std::to_string(GetLastError()));
+        }
+
+        uniform.push_back(block);
+    }
+
+    for (std::uint32_t i = 1; i < kUniformCount; i += 2) {
+        if (!HeapFree(heap, 0, uniform[i])) {
+            throw std::runtime_error("HeapFree(uniform) failed, error " +
+                                     std::to_string(GetLastError()));
+        }
+
+        uniform[i] = nullptr;
+    }
+
+    // Блоки среднего размера: вместе с uniform они переполняют резерв в
+    // 64 КБ, и с забором за ним куча вынуждена создать второй сегмент.
+    std::vector<void*> medium;
+
+    for (std::uint32_t i = 0; i < kMediumCount; ++i) {
+        void* block = HeapAlloc(heap, 0, kMediumSize);
+        if (block == nullptr) {
+            throw std::runtime_error("HeapAlloc(medium) failed, error " +
+                                     std::to_string(GetLastError()));
+        }
+
+        medium.push_back(block);
+    }
+
     for (void* block : blocks) {
         HeapFree(heap, 0, block);
     }
+
+    // Занятые блоки остаются живыми до дампа: иначе подсегменты опустеют.
+    for (void* block : uniform) {
+        if (block != nullptr) {
+            blocks.push_back(block);
+        }
+    }
+
+    blocks.insert(blocks.end(), medium.begin(), medium.end());
 }
+
+// Забор сразу за резервом кучи: не даёт ей расти непрерывно, поэтому
+// следующее расширение уходит в новый сегмент.
+//
+// Находим область, выделенную под кучу (по AllocationBase от адреса кучи),
+// и резервируем страницу без доступа сразу за ней. Продлить сегмент ntdll
+// уже не сможет и создаст новый.
+class heap_guard {
+public:
+    heap_guard() = default;
+
+    heap_guard(const heap_guard&) = delete;
+    heap_guard& operator=(const heap_guard&) = delete;
+
+    // false — забор поставить не удалось, рост кучи пойдёт как обычно.
+    bool install(HANDLE heap) {
+        MEMORY_BASIC_INFORMATION info{};
+
+        if (VirtualQuery(heap, &info, sizeof(info)) == 0) {
+            return false;
+        }
+
+        // Область кучи целиком: идём по регионам с тем же AllocationBase.
+        unsigned char* end = static_cast<unsigned char*>(info.BaseAddress) +
+                             info.RegionSize;
+
+        for (;;) {
+            MEMORY_BASIC_INFORMATION probe{};
+
+            if (VirtualQuery(end, &probe, sizeof(probe)) == 0) {
+                break;
+            }
+
+            if (probe.AllocationBase != info.AllocationBase) {
+                break;
+            }
+
+            end = static_cast<unsigned char*>(probe.BaseAddress) +
+                  probe.RegionSize;
+        }
+
+        guard_ = VirtualAlloc(end, 0x1000, MEM_RESERVE | MEM_COMMIT,
+                              PAGE_NOACCESS);
+
+        return guard_ != nullptr;
+    }
+
+    ~heap_guard() {
+        if (guard_ != nullptr) {
+            VirtualFree(guard_, 0, MEM_RELEASE);
+        }
+    }
+
+private:
+    void* guard_ = nullptr;
+};
 
 // Выделения больше _HEAP.VirtualMemoryThreshold идут мимо сегментов, через
 // VirtualAlloc, и попадают в список _HEAP.VirtualAllocdBlocks.
@@ -191,35 +338,125 @@ HANDLE create_heap(DWORD flags, SIZE_T reserve, SIZE_T commit) {
 }
 
 // Куча с принудительно включённой низкой фрагментацией (LFH).
-HANDLE create_lfh_heap() {
-    const HANDLE heap = create_heap(0, 0, 0);
+// Порядок важен: LFH включается до заполнения, иначе мелкие блоки уйдут в
+// обычные сегменты и подсегментов не появится.
+//
+// Резерв задан явно и небольшим, максимум не ограничен: забор ставится сразу
+// за резервом, поэтому первое же расширение сверх 64 КБ уходит в новый сегмент.
+HANDLE create_lfh_heap(heap_guard& guard) {
+    const HANDLE heap = HeapCreate(0, 0x10000, 0);
+    if (heap == nullptr) {
+        throw std::runtime_error("HeapCreate failed, error " +
+                                 std::to_string(GetLastError()));
+    }
+
     ULONG compatibility = 2; // 2 = включить LFH
 
+    // На XP такого режима нет: HeapSetInformation вернёт FALSE. Это не ошибка,
+    // тест продолжает работать без LFH-подсегментов.
     if (!HeapSetInformation(heap, HeapCompatibilityInformation,
                             &compatibility, sizeof(compatibility))) {
         const DWORD error = GetLastError();
-        HeapDestroy(heap);
-        throw std::runtime_error("HeapSetInformation(LFH) failed, error " +
-                                 std::to_string(error));
+
+        if (error != ERROR_INVALID_PARAMETER && error != ERROR_NOT_SUPPORTED &&
+            error != ERROR_CALL_NOT_IMPLEMENTED) {
+            HeapDestroy(heap);
+            throw std::runtime_error("HeapSetInformation(LFH) failed, error " +
+                                     std::to_string(error));
+        }
     }
 
+    // Забор ставится до заполнения: иначе куча успеет вырасти непрерывно.
+    if (!guard.install(heap)) {
+        throw std::runtime_error("heap_guard install failed, error " +
+                                 std::to_string(GetLastError()));
+    }
+
+    fill_heap(heap);
     return heap;
 }
 
-std::wstring describe_heap(HANDLE heap) {
-    if (heap == nullptr) {
-        return L"<null>";
+// Маркер дочернего процесса: он уже работает с пустым окружением и пишет дамп.
+constexpr wchar_t kChildArgument[] = L"--child";
+
+// Путь к собственному исполняемому файлу.
+std::wstring own_path() {
+    std::vector<WCHAR> buffer(MAX_PATH);
+    DWORD size = 0;
+
+    for (;;) {
+        size = GetModuleFileNameW(nullptr, buffer.data(),
+                                  static_cast<DWORD>(buffer.size()));
+
+        if (size == 0) {
+            throw std::runtime_error("GetModuleFileNameW failed, error " +
+                                     std::to_string(GetLastError()));
+        }
+
+        if (size < buffer.size()) {
+            break;
+        }
+
+        buffer.resize(buffer.size() * 2);
     }
 
-    const std::uintptr_t value = reinterpret_cast<std::uintptr_t>(heap);
-    WCHAR buffer[32];
-    swprintf_s(buffer, L"0x%llx", static_cast<unsigned long long>(value));
-    return buffer;
+    return std::wstring(buffer.data(), size);
+}
+
+// Перезапуск себя с пустым блоком окружения и минимальной командной строкой.
+// Окружение родителя (пути профиля, токены CI, прочие переменные) в дочерний
+// процесс не попадает: lpEnvironment указывает на блок из двух NUL, а не NULL,
+// иначе Windows скопировала бы окружение вызывающего.
+//
+// Ограничение: ImagePathName и CommandLine ядро заполняет само, поэтому путь
+// к exe в дампе неизбежен. Для запуска используйте нейтральный каталог.
+int run_child() {
+    const std::wstring exe = own_path();
+    const std::wstring line = L"\"" + exe + L"\" " + kChildArgument;
+
+    // CreateProcessW требует изменяемый буфер командной строки.
+    std::vector<wchar_t> command_line(line.begin(), line.end());
+    command_line.push_back(L'\0');
+
+    // Пустой блок окружения: две NUL подряд, без единой переменной.
+    const wchar_t empty_environment[] = {L'\0', L'\0'};
+
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+
+    PROCESS_INFORMATION process{};
+
+    const BOOL created = CreateProcessW(
+        exe.c_str(),
+        command_line.data(),
+        nullptr,
+        nullptr,
+        FALSE, // не наследовать handle'ы
+        CREATE_UNICODE_ENVIRONMENT,
+        const_cast<wchar_t*>(empty_environment),
+        nullptr, // рабочая папка не передаётся
+        &startup,
+        &process);
+
+    if (!created) {
+        throw std::runtime_error("CreateProcessW failed, error " +
+                                 std::to_string(GetLastError()));
+    }
+
+    WaitForSingleObject(process.hProcess, INFINITE);
+
+    DWORD code = 1;
+    GetExitCodeProcess(process.hProcess, &code);
+
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+
+    return static_cast<int>(code);
 }
 
 } // namespace
 
-int wmain() {
+int run_test() {
     try {
         std::list<std::uint32_t> numbers;
         tree values;
@@ -243,14 +480,16 @@ int wmain() {
         const HANDLE exceptions_heap = create_heap(HEAP_GENERATE_EXCEPTIONS, 0, 0);
 
         // Куча с LFH: другой механизм выделения внутри того же типа _HEAP.
-        const HANDLE lfh_heap = create_lfh_heap();
+        // Крупные выделения кладутся сюда же, чтобы в одном хипе были видны
+        // все виды: сегменты, LFH-подсегменты и виртуальные блоки.
+        // Забор живёт до конца теста: иначе страница освободится раньше кучи.
+        heap_guard lfh_guard;
+        const HANDLE lfh_heap = create_lfh_heap(lfh_guard);
+        const std::vector<void*> virtual_blocks =
+            fill_virtual_blocks(lfh_heap);
 
         // Куча с собственным reserve/commit: другой размер сегмента.
         const HANDLE reserving_heap = create_heap(0, 0x100000, 0x10000);
-
-        // Крупные выделения: уходят в _HEAP.VirtualAllocdBlocks, а не в сегменты.
-        const std::vector<void*> virtual_blocks =
-            fill_virtual_blocks(reserving_heap);
 
         // Пакет однотипных куч: расширяет PEB.ProcessHeaps за 16 элементов.
         std::vector<HANDLE> extra_heaps;
@@ -260,26 +499,26 @@ int wmain() {
             extra_heaps.push_back(create_heap(0, 0, 0));
         }
 
-        std::wcout << L"std::list<uint32_t> items: " << numbers.size() << L'\n';
-        std::wcout << L"std::map<uint32_t, shared_ptr<wstring>> items: "
-                   << values.size() << L'\n';
-        std::wcout << L"plain heap: " << describe_heap(plain_heap) << L'\n';
-        std::wcout << L"no-serialize heap: "
-                   << describe_heap(no_serialize_heap) << L'\n';
-        std::wcout << L"exceptions heap: "
-                   << describe_heap(exceptions_heap) << L'\n';
-        std::wcout << L"LFH heap: " << describe_heap(lfh_heap) << L'\n';
-        std::wcout << L"reserving heap: " << describe_heap(reserving_heap) << L'\n';
-        std::wcout << L"virtual blocks: " << virtual_blocks.size() << L'\n';
-        std::wcout << L"extra heaps: " << extra_heaps.size() << L'\n';
-
-        const auto dump_path =
-            std::filesystem::current_path() / make_dump_file_name();
+        const std::wstring dump_path =
+            join_path(current_directory(), make_dump_file_name());
         write_minidump(dump_path);
-
-        std::wcout << L"dump: " << dump_path.wstring() << L'\n';
         return 0;
     } catch (const std::exception& error) {
+        std::cerr << "Error: " << error.what() << '\n';
+        return 1;
+    }
+}
+
+// argv[1] == "--child" — это уже перезапуск с пустым окружением: сразу тест.
+int wmain(int argc, wchar_t* argv[]) {
+    if (argc > 1 && std::wstring(argv[1]) == kChildArgument) {
+        return run_test();
+    }
+
+    try {
+        return run_child();
+    } catch (const std::exception& error) {
+        // Ошибку всё же печатаем: иначе код возврата ничего не объясняет.
         std::cerr << "Error: " << error.what() << '\n';
         return 1;
     }

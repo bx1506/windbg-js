@@ -231,7 +231,7 @@ heap <addr>:
   entry <addr>: prev=00740 size=00050 flags=01 unused=14 busy
    lfhSubsegment <addr>: blockSize=00020 blockCount=001d blockOffset=50
     lfhEntry <addr>: index=000 size=00014 unused=0c busy
-    tail <addr>: 0000000000000020 bytes
+    tail <addr>: 0x20 bytes
   uncommitted <start>..<end>: 0xce000 bytes
  stats: entries N (busy N, free N), lfh N (busy N, free N)
 problems: N
@@ -276,7 +276,8 @@ segment_heap` для `_SEGMENT_HEAP` или `heap <addr>: unknown`. Для об�
 `tail` — остаток `internal`-блока после последнего LFH-блока:
 `blockSize - (blockOffset + blockSize блока * blockCount)`. Это обычный
 паддинг, а не ошибка; строка печатается только при полном обходе сетки —
-после ошибки остаток недостоверен и не описывается.
+после ошибки остаток недостоверен и не описывается. Размер печатается как
+`0x..` без выравнивания: это производная величина, а не поле структуры.
 
 ### Источник списка хипов
 

@@ -1848,12 +1848,13 @@ function walkLfhSubsegment(block, blockSize, heap, key, digits, detail, out) {
 
     // За последним блоком сетки могут остаться байты — обычный паддинг
     // подсегмента. После ошибки остаток не описывается: сетка недостоверна.
+    // Размер печатается без выравнивания: это остаток, а не размер поля.
     if (!failed && index === count) {
         var tail = blockSize - (headerOffset + step * count);
 
         if (tail > 0) {
             out.emit(heapLine(4, "tail", toHexAddress(entry, digits),
-                hexField(digits, tail) + " bytes"));
+                "0x" + tail.toString(16) + " bytes"));
         }
     }
 
