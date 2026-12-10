@@ -12,6 +12,7 @@
 //   dx @$scriptContents.cmd("tree 0152d370 -v")
 //   dx @$scriptContents.cmd("heap -v")
 //   dx @$scriptContents.cmd("heap 01526000")
+//   dx @$scriptContents.cmd("heap -x 01526030")
 //
 // Команда list: node (обязательный), nextOffset, prevOffset (необязательные).
 //   nextOffset — смещение поля со ссылкой на следующий узел, по умолчанию 0;
@@ -27,6 +28,8 @@
 //        незакоммиченные диапазоны, LFHKey и параметры кодирования.
 //        Без адреса -v разбирает все хипы подряд.
 //        Без -v печатается только количество хипов.
+//   -x <address> — напечатать блок, которому принадлежит адрес, и его предков.
+//        С адресом хипа ищет только в нём. Если адрес ничей — ничего не печатает.
 //
 // Общие флаги:
 //   -v — подробный вывод: адрес на строку;
@@ -71,9 +74,10 @@ var commandTable = {
         run: runTree
     },
     heap: {
-        usage: 'heap [addr] [-v] [-n count]',
+        usage: 'heap [addr] [-x address] [-v] [-n count]',
         flags: {
             '-v': 'verbose',
+            '-x': { name: 'target', parse: parseAddress },
             '-n': { name: 'limit', parse: parseLimit }
         },
         attrs: [
@@ -1015,8 +1019,8 @@ function compareAddress(left, right) {
         return lh < rh ? -1 : 1;
     }
 
-    var ll = left.getLowPart();
-    var rl = right.getLowPart();
+    var ll = left.getLowPart() >>> 0;
+    var rl = right.getLowPart() >>> 0;
 
     if (ll === rl) {
         return 0;
@@ -2171,6 +2175,295 @@ function walkLfhBuckets(heap, offsets, detail, digits, out) {
     }
 }
 
+// Поиск блока, которому принадлежит адрес.
+//
+// Используется параметр -x, как у встроенной команды !heap: она ищет блок
+// кучи, содержащий адрес. Обход идёт от хипов к сегментам, а внутри
+// сегмента — по цепочке записей; незакоммиченные диапазоны пропускаются.
+// Внутри internal-записи дополнительно проверяются LFH-блоки.
+//
+// Возвращает цепочку предков найденного блока: heap, segment, entry и, если
+// адрес попал в LFH, lfhSubsegment. null — адрес не принадлежит ничему.
+function findBlockByAddress(heaps, target, offsets, encoding, is64, digits, lfhKey) {
+    // offsets здесь — смещения обхода (getHeapWalkOffsets). Для проверки
+    // типа кучи нужны поля из getHeapOffsets, это другой набор.
+    var kindOffsets = getHeapOffsets(is64 ? 8 : 4);
+
+    for (var h = 0; h < heaps.length; h++) {
+        var heap = heaps[h];
+
+        if (classifyHeap(heap, kindOffsets).kind !== "heap") {
+            continue;
+        }
+
+        var ranges = readUncommittedRanges(heap, offsets);
+        var segments;
+
+        try {
+            segments = collectList(heap.add(offsets.segmentList),
+                                   offsets.segmentLink, 0x1000);
+        } catch (error) {
+            continue;
+        }
+
+        var virtualHit = findVirtualBlock(heap, target, offsets, encoding, digits);
+
+        if (virtualHit !== null) {
+            return { heap: heap, segment: null, entry: virtualHit };
+        }
+
+        for (var s = 0; s < segments.length; s++) {
+            var found = findInSegment(
+                segments[s], target, offsets, encoding, ranges, heap,
+                lfhKey, is64, digits);
+
+            if (found !== null) {
+                found.heap = heap;
+                return found;
+            }
+        }
+    }
+
+    return null;
+}
+
+// Виртуальные блоки лежат вне сегментов, но принадлежат куче: адрес внутри
+// [node, node + commitSize) считается принадлежащим блоку.
+function findVirtualBlock(heap, target, offsets, encoding, digits) {
+    var blocks;
+
+    try {
+        blocks = collectList(heap.add(offsets.virtualAllocdBlocks), 0, 0x1000);
+    } catch (error) {
+        return null;
+    }
+
+    for (var i = 0; i < blocks.length; i++) {
+        var node = blocks[i];
+
+        try {
+            var commit = readPointerAt(node.add(offsets.vaCommit));
+
+            if (compareAddress(target, node) >= 0 &&
+                compareAddress(target, node.add(commit)) < 0) {
+                return { addr: node, size: commit };
+            }
+        } catch (error) {
+            continue;
+        }
+    }
+
+    return null;
+}
+
+// Поиск адреса в одном сегменте.
+function findInSegment(segment, target, offsets, encoding, ranges, heap,
+                       lfhKey, is64, digits) {
+    var first;
+    var last;
+
+    try {
+        first = readPointerAt(segment.add(offsets.segmentFirst));
+        last = readPointerAt(segment.add(offsets.segmentLast));
+    } catch (error) {
+        return null;
+    }
+
+    if (compareAddress(target, first) < 0 || compareAddress(target, last) >= 0) {
+        return null;
+    }
+
+    var current = first;
+    var seen = new Set();
+    var granule = is64 ? 16 : 8;
+
+    while (compareAddress(current, last) < 0) {
+        var key = addressKey(current);
+
+        if (seen.has(key)) {
+            break;
+        }
+
+        seen.add(key);
+
+        var gap = findUncommittedRange(ranges, current);
+
+        if (gap !== null) {
+            current = gap.end;
+            continue;
+        }
+
+        var decoded;
+
+        try {
+            decoded = decodeHeapEntry(current, encoding, is64);
+        } catch (error) {
+            return null;
+        }
+
+        if (decoded.size === 0) {
+            return null;
+        }
+
+        var next = current.add(decoded.size);
+
+        if (compareAddress(target, next) < 0) {
+            var entry = { addr: current, size: decoded.size, block: decoded };
+
+            if (!isLfhInternalBlock(decoded)) {
+                return { segment: segment, entry: entry };
+            }
+
+            var lfh = findLfhBlock(current.add(granule), target, decoded.size,
+                                   offsets, heap, lfhKey, is64, digits);
+
+            return { segment: segment, entry: entry,
+                     lfhSubsegment: lfh ? lfh.subsegment : null,
+                     lfhEntry: lfh ? lfh.entry : null };
+        }
+
+        current = next;
+    }
+
+    return null;
+}
+
+// Поиск LFH-блока внутри internal-записи. Первый блок ищется тем же
+// способом, что и при обычном обходе.
+function findLfhBlock(udh, target, blockSize, offsets, heap, lfhKey, is64, digits) {
+    var sub;
+    var count;
+    var step;
+    var first;
+
+    try {
+        sub = readPointerAt(udh.add(offsets.udhSubSegment));
+
+        if (isNullAddress(sub)) {
+            return null;
+        }
+
+        count = readUint32(sub.add(offsets.subBlockCount)) & 0xffff;
+        step = lfhBlockSize(sub, offsets, is64 ? 0x10 : 0x08);
+        first = lfhFirstOffset(udh, offsets);
+    } catch (error) {
+        return null;
+    }
+
+    if (count === 0 || first === null || step === 0) {
+        return null;
+    }
+
+    var granule = is64 ? 16 : 8;
+    var headerOffset = first + granule;
+    var entry = udh.subtract(granule).add(headerOffset);
+    var end = entry.add(step * count);
+    var index = 0;
+
+    while (compareAddress(entry, end) < 0 && index < count) {
+        var next = entry.add(step);
+
+        if (compareAddress(target, entry) >= 0 &&
+            compareAddress(target, next) < 0) {
+            var state;
+
+            try {
+                state = heapValue(host.memory.readMemoryValues(
+                    entry.add(is64 ? 0x0f : 0x07), 1, 1)[0]);
+            } catch (error) {
+                return null;
+            }
+
+            return {
+                subsegment: { addr: udh.subtract(granule), blockOffset: headerOffset,
+                              blockSize: step, blockCount: count },
+                entry: { addr: entry, size: step, index: index,
+                         unused: state & 0x3f, exists: (state & 0x80) !== 0 }
+            };
+        }
+
+        entry = next;
+        index++;
+    }
+
+    return null;
+}
+
+// Печать найденного блока и его предков. Печатаются только строки пути,
+// без соседей и без статистики: цель параметра -x — показать, чему
+// принадлежит адрес.
+function printFoundBlock(found, offsets, encoding, lfhKey, is64, digits, out) {
+    var heap = found.heap;
+    var heapKind = findFoundKind(heap);
+
+    var heapDetail = encoding ? "xorKey " + encoding.keyHex : "xorKey unreadable";
+
+    heapDetail += " lfhKey " +
+        (lfhKey === null ? "unreadable" : lfhKey.toString(16));
+
+    if (heapKind !== "heap") {
+        heapDetail += " " + heapKind;
+    }
+
+    out.error(heapLine(0, "heap", toHexAddress(heap, digits), heapDetail));
+
+    if (found.segment !== null) {
+        var base = readPointerAt(found.segment.add(offsets.segmentBase));
+        var pages = readUint32(found.segment.add(offsets.segmentPages));
+        var first = readPointerAt(found.segment.add(offsets.segmentFirst));
+        var last = readPointerAt(found.segment.add(offsets.segmentLast));
+
+        out.error(heapLine(1, "segment", toHexAddress(base, digits),
+            "range " + toHexAddress(first, digits) +
+            ".." + toHexAddress(last, digits) +
+            " pages " + pages.toString(16)));
+    }
+
+    var entry = found.entry;
+
+    if (entry.block) {
+        var block = entry.block;
+
+        out.error(heapLine(2, "entry", toHexAddress(entry.addr, digits),
+            "prev " + padField(5, block.prev) +
+            " size " + padField(5, block.size) +
+            " flags " + hexField(2, block.flags) +
+            " unused " + hexField(2, block.unused) +
+            (block.busy ? " busy" : " free") +
+            (isLfhInternalBlock(block) ? " internal" : "")));
+    } else {
+        // Виртуальный блок: у него нет цепочки, только размер коммита.
+        out.error(heapLine(2, "virtualBlock", toHexAddress(entry.addr, digits),
+            "size " + entry.size.toString(16) + " busy"));
+    }
+
+    if (found.lfhSubsegment) {
+        var sub = found.lfhSubsegment;
+
+        out.error(heapLine(3, "lfhSubsegment", toHexAddress(sub.addr, digits),
+            "blockSize " + sub.blockSize.toString(16) +
+            " blockCount " + sub.blockCount.toString(16) +
+            " blockOffset " + sub.blockOffset.toString(16)));
+
+        var lfh = found.lfhEntry;
+        var busy = lfh.unused !== 0;
+
+        out.error(heapLine(4, "lfhEntry", toHexAddress(lfh.addr, digits),
+            "index " + padField(3, lfh.index) +
+            " size " + padField(5, busy ? lfh.size - lfh.unused : lfh.size) +
+            " unused " + hexField(2, lfh.unused) +
+            (busy ? " busy" : " free")));
+    }
+}
+
+function findFoundKind(heap) {
+    try {
+        return classifyHeap(heap, getHeapOffsets(getPointerSize())).kind;
+    } catch (error) {
+        return "unknown";
+    }
+}
+
 // Перечисление хипов процесса.
 // Основной источник — связный список ntdll!RtlpProcessHeaps (Windows 10 2004+,
 // проверено на 26100). Если символа нет (например, 17763), берётся массив
@@ -2182,6 +2475,7 @@ function runHeap(attrs, flags) {
     var digits = pointerSize * 2;
     var verbose = !!(flags && flags.verbose);
     var limit = flags && flags.limit !== undefined ? flags.limit : null;
+    var target = flags && flags.target !== undefined ? flags.target : null;
 
     var out = {
         // Обычный вывод печатается только в подробном режиме.
@@ -2213,9 +2507,122 @@ function runHeap(attrs, flags) {
         }
     }
 
+    // -x: найти блок, которому принадлежит адрес, и напечатать только его
+    // с предками. Пустой результат ничего не печатает.
+    function runSearch(only, address) {
+        var heaps = only;
+        var is64 = pointerSize === 8;
+
+        // Для поиска нужны смещения обхода (сегменты, записи, LFH), а не
+        // только поля списка куч: getHeapOffsets их не содержит.
+        var walkOffsets = getHeapWalkOffsets(pointerSize);
+
+        if (heaps === null) {
+            heaps = collectHeapsForSearch();
+
+            if (heaps.length === 0) {
+                return;
+            }
+        } else if (classifyHeap(heaps[0], offsets).kind !== "heap") {
+            return;
+        }
+
+        var encoding = readHeapEncoding(heaps[0], walkOffsets, is64);
+        var lfhKey = readLfhKey();
+        var found = findBlockByAddress(
+            heaps, address, walkOffsets, encoding, is64, digits, lfhKey);
+
+        if (found === null) {
+            return;
+        }
+
+        // Ключ кодирования у каждого хипа свой: для найденного блока берём
+        // ключ его кучи, а не первого из списка.
+        var heapEncoding = readHeapEncoding(found.heap, walkOffsets, is64);
+
+        printFoundBlock(found, walkOffsets, heapEncoding, lfhKey, is64, digits, out);
+    }
+
+    // Список куч для поиска: тот же источник, что и у обычного обхода, но
+    // без вывода и без остановки на битых записях — поиск должен просто
+    // пройти по всем кандидатам.
+    function collectHeapsForSearch() {
+        var result = [];
+        var seen = new Set();
+
+        function add(heap) {
+            if (isNullAddress(heap)) {
+                return;
+            }
+
+            var key = addressKey(heap);
+
+            if (!seen.has(key)) {
+                seen.add(key);
+                result.push(heap);
+            }
+        }
+
+        try {
+            var head = tryEvaluateAddress("ntdll!RtlpProcessHeaps");
+
+            if (head !== null) {
+                var headKey = addressKey(head);
+                var current = readPointerAt(head);
+                var hops = new Set();
+                var count = 0;
+
+                while (addressKey(current) !== headKey && count < MAX_HEAPS) {
+                    var k = addressKey(current);
+
+                    if (hops.has(k)) {
+                        break;
+                    }
+
+                    hops.add(k);
+                    add(readPointerAt(current.add(listLayout.heap)));
+                    count++;
+                    current = readPointerAt(current);
+                }
+            }
+        } catch (error) {
+            // список недоступен — остаётся PEB
+        }
+
+        try {
+            var peb = getPebAddress();
+            var number = readUint32(peb.add(offsets.numberOfHeaps));
+            var maximum = readUint32(peb.add(offsets.maximumNumberOfHeaps));
+            var array = readPointerAt(peb.add(offsets.processHeaps));
+            var limitCount = Math.min(number, maximum, MAX_HEAPS);
+
+            if (limitCount > 0 && !isNullAddress(array)) {
+                var values = host.memory.readMemoryValues(
+                    array, limitCount, pointerSize);
+
+                if (values && values.length >= limitCount) {
+                    for (var i = 0; i < limitCount; i++) {
+                        add(toInt64(values[i]));
+                    }
+                }
+            }
+        } catch (error) {
+            // PEB недоступен — остаётся список
+        }
+
+        return result;
+    }
+
     // Указан адрес: разбираем только этот хип, список не запрашиваем.
     if (attrs.address !== undefined) {
         var single = attrs.address;
+
+        // -x вместе с адресом хипа: ищем только в нём.
+        if (target !== null) {
+            runSearch([single], target);
+            return;
+        }
+
         var singleKind = classifyHeap(single, offsets).kind;
         var result = reportHeapContents(single, singleKind, flags, digits, out);
 
@@ -2230,6 +2637,12 @@ function runHeap(attrs, flags) {
                 "problems: " + totalProblems + "\n");
         }
 
+        return;
+    }
+
+    // -x без адреса хипа: ищем по всем хипам процесса.
+    if (target !== null) {
+        runSearch(null, target);
         return;
     }
 
