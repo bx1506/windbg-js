@@ -2144,7 +2144,7 @@ function reportHeapContents(heap, kind, options, digits, out) {
                 ? "segment heap: walking is not implemented"
                 : "not a heap: walking is not possible"));
 
-        return { problems: 0, lfhBlocks: 0, lfhBusy: 0, lfhFree: 0 };
+        return { problems: 0 };
     }
 
     var ranges = readUncommittedRanges(heap, offsets);
@@ -2156,7 +2156,7 @@ function reportHeapContents(heap, kind, options, digits, out) {
     } catch (error) {
         out.error(heapLine(1, "segments", "",
             "cannot read segment list: " + error.message));
-        return { problems: 1, lfhBlocks: 0, lfhBusy: 0, lfhFree: 0 };
+        return { problems: 1 };
     }
 
     var total = { blocks: 0, busy: 0, free: 0, broken: 0,
@@ -2260,10 +2260,7 @@ function reportHeapContents(heap, kind, options, digits, out) {
         printSizeStats(" total free: ", total.freeHist, out, statsLimit);
     }
 
-    return { problems: total.broken,
-             lfhBlocks: total.lfhBlocks,
-             lfhBusy: total.lfhBusy,
-             lfhFree: total.lfhFree };
+    return { problems: total.broken };
 }
 
 // LFH-подсегменты из бакетов _HEAP_LFH_CONTEXT.
@@ -2587,7 +2584,6 @@ function runHeap(attrs, flags) {
     var offsets = getHeapOffsets(pointerSize);
     var listLayout = getHeapListLayout(pointerSize);
     var totalProblems = 0;
-    var totalLfhBlocks = 0;
 
     function reportSize(count, truncated) {
         if (truncated) {
@@ -2909,7 +2905,6 @@ function runHeap(attrs, flags) {
             heapAddress, kind, flags, digits, out);
 
         totalProblems += result.problems;
-        totalLfhBlocks += result.lfhBlocks;
 
         walked++;
     }
@@ -2919,10 +2914,5 @@ function runHeap(attrs, flags) {
     if (totalProblems > 0) {
         host.diagnostics.debugLog(
             "problems: " + totalProblems + "\n");
-    }
-
-    if (verbose) {
-        host.diagnostics.debugLog(
-            "lfh entries: " + totalLfhBlocks + "\n");
     }
 }
