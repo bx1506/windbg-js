@@ -372,8 +372,16 @@ function spaces(count) {
 
 // Размер указателя цели: 4 для x86, 8 для x64.
 // Свойство есть и в WinDbg из Store, и в cdb/windbg из Windows SDK.
+// Значение кэшируется: readPointerAt обращается сюда на каждое чтение
+// указателя, а обращение к host.currentSession заметно дороже.
+var pointerSizeCache = 0;
+
 function getPointerSize() {
-    return host.currentSession.Attributes.Machine.PointerSize;
+    if (pointerSizeCache === 0) {
+        pointerSizeCache = host.currentSession.Attributes.Machine.PointerSize;
+    }
+
+    return pointerSizeCache;
 }
 
 // На x86 readMemoryValues возвращает Number, на x64 — Int64.
@@ -566,8 +574,15 @@ function heapGeneration() {
 
 // Смещения полей ntdll для разбора хипов.
 // Берутся из типов ntdll; если символов нет — значения по умолчанию для
-// текущей разрядности.
+// текущей разрядности. Результат кэшируется: разбор типов и поиск символов
+// на каждом хипе стоил дороже самого обхода.
+var heapOffsetsCache = {};
+
 function getHeapOffsets(pointerSize) {
+    if (heapOffsetsCache[pointerSize]) {
+        return heapOffsetsCache[pointerSize];
+    }
+
     var x64 = pointerSize === 8;
     var generation = heapGeneration();
     var xp = generation === 5;
@@ -633,6 +648,7 @@ function getHeapOffsets(pointerSize) {
         // символов ntdll нет — остаются значения по умолчанию
     }
 
+    heapOffsetsCache[pointerSize] = offsets;
     return offsets;
 }
 
@@ -1199,8 +1215,15 @@ function shiftLeft4(value) {
 }
 
 // Смещения полей для обхода. Берутся из типов ntdll, при отсутствии
-// символов остаются значения для текущей разрядности.
+// символов остаются значения для текущей разрядности. Кэш обязателен:
+// функция вызывается для каждого хипа и каждого LFH-подсегмента.
+var heapWalkOffsetsCache = {};
+
 function getHeapWalkOffsets(pointerSize) {
+    if (heapWalkOffsetsCache[pointerSize]) {
+        return heapWalkOffsetsCache[pointerSize];
+    }
+
     var x64 = pointerSize === 8;
     var generation = heapGeneration();
     var xp = generation === 5;
@@ -1396,6 +1419,7 @@ function getHeapWalkOffsets(pointerSize) {
     // смещения от начала самого битмапа. Подстановка через useField здесь
     // не годится.
 
+    heapWalkOffsetsCache[pointerSize] = offsets;
     return offsets;
 }
 
@@ -1404,8 +1428,18 @@ function getHeapWalkOffsets(pointerSize) {
 // старшая половина участвует в декодировании подсегмента); на x86 — dword.
 // Возвращается как {low, high} в 32-битных половинах: сам ключ не влезает
 // в Number, а склеивать его в строку для арифметики неудобно.
+//
+// Адрес символа кэшируется: readLfhKey вызывается для каждой LFH-зоны, а
+// разрешение символа через ExecuteCommand стоит несоизмеримо дороже чтения
+// самого ключа.
+var lfhKeySymbolAddress;
+
 function readLfhKey() {
-    var address = tryEvaluateAddress("ntdll!RtlpLFHKey");
+    if (lfhKeySymbolAddress === undefined) {
+        lfhKeySymbolAddress = tryEvaluateAddress("ntdll!RtlpLFHKey");
+    }
+
+    var address = lfhKeySymbolAddress;
 
     if (address === null) {
         // Символа нет — остаётся значение, выведенное из подсегмента (если его
@@ -1431,12 +1465,12 @@ function readLfhKey() {
         // В XP/2003 нулевой RtlpLFHKey означает, что ключ ещё не задан:
         // его нужно вывести из зоны.
         if (heapGeneration() === 5 && key.low === 0 && key.high === 0) {
-            return null;
+            return derivedLfhKey;
         }
 
         return key;
     } catch (error) {
-        return null;
+        return derivedLfhKey;
     }
 }
 
@@ -2013,11 +2047,17 @@ function walkSegmentEntries(segment, offsets, encoding, ranges, heap, lfhKey,
             stats.busy++;
             var usedSize = decoded.size - decoded.unused;
             stats.busySize += usedSize;
-            bumpSize(stats.busyHist, usedSize);
+
+            if (out.statistics) {
+                bumpSize(stats.busyHist, usedSize);
+            }
         } else {
             stats.free++;
             stats.freeSize += decoded.size;
-            bumpSize(stats.freeHist, decoded.size);
+
+            if (out.statistics) {
+                bumpSize(stats.freeHist, decoded.size);
+            }
         }
 
         if (detail && !out.exhausted()) {
@@ -2933,11 +2973,17 @@ function walkLfhSubsegment(block, blockSize, heap, key, digits, detail, out) {
             result.busy++;
             var usedSize = step - unused;
             result.busySize += usedSize;
-            bumpSize(result.busyHist, usedSize);
+
+            if (out.statistics) {
+                bumpSize(result.busyHist, usedSize);
+            }
         } else {
             result.free++;
             result.freeSize += step;
-            bumpSize(result.freeHist, step);
+
+            if (out.statistics) {
+                bumpSize(result.freeHist, step);
+            }
         }
 
         result.blocks++;
@@ -3118,14 +3164,20 @@ function walkXpLfhZone(entry, blockSize, zone, heap, key, digits, detail, out) {
 
             result.busy++;
             result.busySize += usedSize;
-            bumpSize(result.busyHist, usedSize);
+
+            if (out.statistics) {
+                bumpSize(result.busyHist, usedSize);
+            }
         } else {
             // У свободного блока UnusedBytes не участвует: как и для обычных
             // записей, used равен полному размеру слота.
             usedSize = zone.step;
             result.free++;
             result.freeSize += usedSize;
-            bumpSize(result.freeHist, usedSize);
+
+            if (out.statistics) {
+                bumpSize(result.freeHist, usedSize);
+            }
         }
 
         result.blocks++;
@@ -3373,7 +3425,9 @@ function reportHeapContents(heap, kind, options, digits, out) {
     // LFH-бакеты: подсегменты, которые не нашлись внутри internal-блоков.
     // _HEAP_LFH_CONTEXT есть только с Windows 10: в Windows 7 и 8 FrontEndHeap
     // указывает на другую структуру, и читать её этим кодом нельзя.
-    if (heapGeneration() === 10) {
+    // Строки lfhBucket печатаются только при -v, поэтому без него обход
+    // бакетов не нужен: это заметная часть времени на больших кучах.
+    if (detail && heapGeneration() === 10) {
         try {
             var typeValue = heapValue(host.memory.readMemoryValues(
                 heap.add(offsets.frontEndHeapType), 1, 1)[0]);
@@ -3538,6 +3592,11 @@ function findFoundKind(heap) {
 // Без адреса обходятся все хипы на полную глубину; -v включает подробный
 // вывод элементов, ошибки печатаются всегда.
 function runHeap(attrs, flags) {
+    // Разрешение RtlpLFHKey кэшируется на команду: если символа нет, не
+    // повторяем дорогой ExecuteCommand на каждой зоне, но даём следующей
+    // команде шанс после догрузки символов.
+    lfhKeySymbolAddress = undefined;
+
     var pointerSize = getPointerSize();
     var digits = pointerSize * 2;
     var verbose = !!(flags && flags.verbose);
@@ -3573,6 +3632,9 @@ function runHeap(attrs, flags) {
         target: searchTarget,
         // Активный фильтр по размеру: null — печатать всё.
         filter: filter,
+        // Собирать ли гистограмму размеров для -stat. Без -stat она не нужна:
+        // это заметная доля работы на больших кучах.
+        statistics: !!(flags && flags.statistics),
         // Сколько конечных элементов (entry, lfhEntry, virtualBlock) уже
         // напечатано в текущем хипе и предел на хип.
         printed: 0,
