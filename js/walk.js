@@ -2846,9 +2846,19 @@ function walkLfhSubsegment(block, blockSize, heap, key, digits, detail, out) {
     }
 
     if (first === null) {
-        out.error("   lfhSubsegment " + toHexAddress(block, digits) +
-                        ": LFH key is unreadable, block offset unknown");
-        result.broken++;
+        // Ключ один на процесс: не повторяем ошибку ни на каждый подсегмент,
+        // ни на каждый хип. Остальные сообщения — только в -v.
+        if (!out.lfhKeyError) {
+            out.lfhKeyError = true;
+            out.error(heapLine(0, "heap", toHexAddress(heap, digits),
+                "lfhKey unreadable and cannot be derived, " +
+                "LFH subsegments skipped"));
+            result.broken++;
+        }
+
+        out.info(3, heapLine(3, "lfhSubsegment",
+            toHexAddress(block, digits),
+            "LFH key is unreadable, block offset unknown"));
         return result;
     }
 
@@ -3678,6 +3688,9 @@ function runHeap(attrs, flags) {
         // Собирать ли гистограмму размеров для -stat. Без -stat она не нужна:
         // это заметная доля работы на больших кучах.
         statistics: !!(flags && flags.statistics),
+        // Ошибка о недоступном LFH-ключе выводится один раз на команду:
+        // ключ один на процесс, поэтому повторять её для каждого хипа незачем.
+        lfhKeyError: false,
         // Сколько конечных элементов (entry, lfhEntry, virtualBlock) уже
         // напечатано в текущем хипе и предел на хип.
         printed: 0,
