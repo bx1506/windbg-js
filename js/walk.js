@@ -2396,7 +2396,10 @@ function reportHeapContents(heap, kind, options, digits, out) {
             var reserve = readPointerAt(blocks[v].add(offsets.vaReserve));
             var commit = readPointerAt(blocks[v].add(offsets.vaCommit));
 
-            if (detail && !out.exhausted() &&
+            // virtualBlock — конечный элемент, но у него нет used, поэтому
+            // фильтру по размеру он не соответствует и при -flt не печатается
+            // (иначе он ещё и съедал бы квоту -n).
+            if (detail && out.filter === null && !out.exhausted() &&
                 out.hits(blocks[v], commit)) {
                 // Виртуальный блок лежит вне сегментов: в пути к нему нет
                 // segment, накопленный от предыдущего обхода.
