@@ -155,9 +155,14 @@ void write_minidump(const std::wstring& path) {
     }
 }
 
-// Количество блоков одного размера: 60 даёт несколько LFH-подсегментов
-// (в подсегмент влезает до 64 блоков, при 60 часть уходит в следующий).
-constexpr std::uint32_t kUniformCount = 60;
+// Количество блоков одного размера для LFH-кучи. Большое значение нужно,
+// чтобы получить много LFH-подсегментов; остальным кучам столько не надо.
+constexpr std::uint32_t kUniformCount = 60000;
+
+// Обычное количество для куч, которым нужны лишь разные пути выделения:
+// небольшой набор живых блоков, чтобы в дампе были свободные и занятые
+// записи, но без лишнего расхода памяти.
+constexpr std::uint32_t kSmallUniformCount = 60;
 
 // Размер блока в LFH-диапазоне (0x40..0x4000), кратен гранулярности.
 constexpr std::size_t kUniformSize = 0x80;
@@ -169,7 +174,7 @@ constexpr std::size_t kMediumSize = 0x2000;
 
 // Наполняет кучу блоками разных размеров, чтобы появились сегменты
 // и задействовались разные пути выделения.
-void fill_heap(HANDLE heap) {
+void fill_heap(HANDLE heap, std::uint32_t uniformCount) {
     if (heap == nullptr) {
         throw std::invalid_argument("fill_heap: null heap");
     }
@@ -198,7 +203,7 @@ void fill_heap(HANDLE heap) {
     // Освобождённые не трогаются повторно в общем цикле ниже.
     std::vector<void*> uniform;
 
-    for (std::uint32_t i = 0; i < kUniformCount; ++i) {
+    for (std::uint32_t i = 0; i < uniformCount; ++i) {
         void* block = HeapAlloc(heap, 0, kUniformSize);
         if (block == nullptr) {
             throw std::runtime_error("HeapAlloc(uniform) failed, error " +
@@ -208,7 +213,7 @@ void fill_heap(HANDLE heap) {
         uniform.push_back(block);
     }
 
-    for (std::uint32_t i = 1; i < kUniformCount; i += 2) {
+    for (std::uint32_t i = 1; i < uniformCount; i += 2) {
         if (!HeapFree(heap, 0, uniform[i])) {
             throw std::runtime_error("HeapFree(uniform) failed, error " +
                                      std::to_string(GetLastError()));
@@ -330,14 +335,17 @@ std::vector<void*> fill_virtual_blocks(HANDLE heap) {
 }
 
 // Создаёт дополнительную кучу и наполняет её.
-HANDLE create_heap(DWORD flags, SIZE_T reserve, SIZE_T commit) {
+// uniformCount — сколько блоков одного размера добавить; большие наборы
+// нужны только LFH-куче, остальным хватает небольшого.
+HANDLE create_heap(DWORD flags, SIZE_T reserve, SIZE_T commit,
+                   std::uint32_t uniformCount = kSmallUniformCount) {
     const HANDLE heap = HeapCreate(flags, reserve, commit);
     if (heap == nullptr) {
         throw std::runtime_error("HeapCreate failed, error " +
                                  std::to_string(GetLastError()));
     }
 
-    fill_heap(heap);
+    fill_heap(heap, uniformCount);
     return heap;
 }
 
@@ -376,7 +384,7 @@ HANDLE create_lfh_heap(heap_guard& guard) {
     // ошибка: куча просто вырастет обычным образом.
     guard.install(heap);
 
-    fill_heap(heap);
+    fill_heap(heap, kUniformCount);
     return heap;
 }
 
@@ -511,7 +519,9 @@ int run_test() {
         extra_heaps.reserve(kExtraHeapCount);
 
         for (std::size_t i = 0; i < kExtraHeapCount; ++i) {
-            extra_heaps.push_back(create_heap(0, 0, 0));
+            // Этим кучам нужен только сам факт наличия в PEB.ProcessHeaps:
+            // большой набор однотипных блоков здесь не нужен.
+            extra_heaps.push_back(create_heap(0, 0, 0, 0));
         }
 
         const std::wstring dump_path =
