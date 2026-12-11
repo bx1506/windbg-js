@@ -1320,7 +1320,9 @@ function readLfhKey() {
     var address = tryEvaluateAddress("ntdll!RtlpLFHKey");
 
     if (address === null) {
-        return null;
+        // Символа нет — остаётся значение, выведенное из подсегмента (если его
+        // уже нашли) или null. Саму попытку делает cachedLfhKey.
+        return derivedLfhKey;
     }
 
     try {
@@ -1338,6 +1340,19 @@ function readLfhKey() {
     } catch (error) {
         return null;
     }
+}
+
+// Выведенный ключ запоминается на процесс: ntdll!RtlpLFHKey один на процесс,
+// поэтому разбирать подсегменты для каждого хипа не нужно. Кэшируется только
+// успех: если в первом хипе LFH не оказалось, следующий хип попробует снова.
+var derivedLfhKey = null;
+
+function cachedLfhKey(heap, offsets, encoding, is64) {
+    if (derivedLfhKey === null) {
+        derivedLfhKey = deriveLfhKey(heap, offsets, encoding, is64);
+    }
+
+    return derivedLfhKey;
 }
 
 // Кодировщик заголовков: EncodeFlagMask и Encoding из _HEAP.
@@ -1952,6 +1967,187 @@ function lfhChecksumOk(entry, heap, key, is64, subSegment) {
     return decoded.lo === want.lo && decoded.hi === want.hi;
 }
 
+// Выводит LFH-ключ процесса из первого целого подсегмента.
+//
+// Только Windows 7 и 8: там адрес первого блока известен заранее (константа
+// или готовое поле UDH), поэтому круг «адрес зависит от ключа» не возникает и
+// формула точная. В Windows 10 первый блок зашифрован и здесь не разбирается.
+//
+// В Windows 7 и 8 codeword блока кодирует адрес дескриптора подсегмента:
+//   x64: ((block ^ heap) >> 4) ^ codeword40 ^ key40 == sub >> 4
+//   x86: (block >> 3) ^ codeword32 ^ heap ^ key32 == sub
+// Отсюда ключ вычисляется за одно действие. Найденное значение проверяется
+// на всех блоках сетки тем же lfhChecksumOk, который для этих версий как раз
+// сравнивает декодированный адрес с дескриптором.
+//
+// Возвращает {low, high} или null. Ничего не печатает и кэшем не пользуется:
+// это делает cachedLfhKey.
+function deriveLfhKey(heap, offsets, encoding, is64) {
+    if (lfhGeneration() === 10) {
+        return null;
+    }
+
+    var granularity = is64 ? 0x10 : 0x08;
+    var ranges;
+    var segments;
+
+    try {
+        ranges = readUncommittedRanges(heap, offsets);
+        segments = collectList(heap.add(offsets.segmentList),
+                               offsets.segmentLink, 0x1000);
+    } catch (error) {
+        return null;
+    }
+
+    for (var s = 0; s < segments.length; s++) {
+        var first;
+        var last;
+
+        try {
+            first = readPointerAt(segments[s].add(offsets.segmentFirst));
+            last = readPointerAt(segments[s].add(offsets.segmentLast));
+        } catch (error) {
+            continue;
+        }
+
+        var current = first;
+        var seen = new Set();
+
+        while (compareAddress(current, last) < 0) {
+            var key = addressKey(current);
+
+            if (seen.has(key)) {
+                break;
+            }
+
+            seen.add(key);
+
+            var gap = findUncommittedRange(ranges, current);
+
+            if (gap !== null) {
+                current = gap.end;
+                continue;
+            }
+
+            var decoded;
+
+            try {
+                decoded = decodeHeapEntry(current, encoding, is64);
+            } catch (error) {
+                break;
+            }
+
+            if (decoded.size === 0) {
+                break;
+            }
+
+            if (isLfhInternalBlock(decoded)) {
+                var derived = deriveKeyFromBlock(
+                    current, decoded.size, heap, offsets, is64, granularity);
+
+                if (derived !== null) {
+                    return derived;
+                }
+            }
+
+            current = current.add(decoded.size);
+        }
+    }
+
+    return null;
+}
+
+// Пробует вывести ключ из одного internal-блока. Возвращает {low, high} или
+// null, если это не подсегмент LFH либо ключ не подтвердился на сетке.
+function deriveKeyFromBlock(block, blockSize, heap, offsets, is64, granularity) {
+    var udh = block.add(granularity);
+    var sub;
+    var count;
+    var step;
+    var first;
+    var signature;
+
+    try {
+        signature = readUint32(udh.add(offsets.udhSignature));
+
+        if (signature !== LFH_SIGNATURE) {
+            return null;
+        }
+
+        sub = readPointerAt(udh.add(offsets.udhSubSegment));
+
+        if (isNullAddress(sub)) {
+            return null;
+        }
+
+        count = readUint32(sub.add(offsets.subBlockCount)) & 0xffff;
+        step = lfhBlockSize(sub, offsets, granularity);
+        first = lfhFirstOffset(udh, offsets);
+    } catch (error) {
+        return null;
+    }
+
+    if (first === null || count === 0 || count > 0x1000) {
+        return null;
+    }
+
+    if (step < granularity) {
+        return null;
+    }
+
+    // Сетка обязана помещаться в саму запись, иначе это не тот блок.
+    if (first + granularity + step * count > blockSize) {
+        return null;
+    }
+
+    var entry = udh.add(first);
+    var codeword;
+    var key;
+
+    try {
+        codeword = readUint32(is64 ? entry.add(8) : entry);
+
+        if (is64) {
+            // Ключ живёт в том же «сдвинутом» домене, что и в lfhChecksumOk:
+            // key = ((block ^ heap) >> 4) ^ codeword ^ (sub >> 4).
+            var word = {
+                lo: codeword,
+                hi: readUint32(entry.add(12)) & 0xff
+            };
+
+            var derived = xorParts(shiftRight4(xorParts(addressParts(entry),
+                                                        addressParts(heap))), word);
+            derived = xorParts(derived, shiftRight4(addressParts(sub)));
+
+            key = { low: derived.lo >>> 0, high: derived.hi >>> 0 };
+        } else {
+            var plain = xor32((entry.getLowPart() >>> 3) >>> 0, codeword);
+            plain = xor32(plain, heap.getLowPart() >>> 0);
+            plain = xor32(plain, sub.getLowPart() >>> 0);
+
+            key = { low: plain >>> 0, high: 0 };
+        }
+    } catch (error) {
+        return null;
+    }
+
+    // Сверка на всех блоках: у настоящего ключа декодированный адрес совпадает
+    // с дескриптором, у случайного — нет.
+    for (var i = 0; i < count; i++) {
+        var at = entry.add(step * i);
+
+        try {
+            if (!lfhChecksumOk(at, heap, key, is64, sub)) {
+                return null;
+            }
+        } catch (error) {
+            return null;
+        }
+    }
+
+    return key;
+}
+
 // Бит занятости в BusyBitmap.
 //
 // В Windows 10 слова всегда 64-битные на обеих разрядностях:
@@ -2317,6 +2513,13 @@ function reportHeapContents(heap, kind, options, digits, out) {
     // значение раздували вывод, а оба поля относятся к куче целиком.
     var encoding = readHeapEncoding(heap, offsets, is64);
     var lfhKey = readLfhKey();
+
+    // Символа ntdll!RtlpLFHKey может не быть. В Windows 7 и 8 ключ выводится
+    // из первого целого подсегмента: там адрес первого блока не зависит от
+    // ключа. Попытка одна на процесс и только для этих версий.
+    if (lfhKey === null && kind === "heap" && lfhGeneration() < 10) {
+        lfhKey = cachedLfhKey(heap, offsets, encoding, is64);
+    }
 
     if (detail) {
         var heapDetail = encoding
