@@ -493,11 +493,66 @@ function getPebAddress() {
     return evaluateAddress("@$peb");
 }
 
+// Версия ОС цели. Нужна только для выбора значений по умолчанию: часть полей
+// _HEAP и весь формат LFH менялись между версиями, и без символов ntdll
+// смещения не угадать. Символы, если есть, дают те же значения и имеют
+// приоритет.
+var osVersionCache = null;
+
+function getOsVersion() {
+    if (osVersionCache !== null) {
+        return osVersionCache;
+    }
+
+    var x64 = getPointerSize() === 8;
+    var at = { major: x64 ? 0x118 : 0xa4, minor: x64 ? 0x11c : 0xa8 };
+
+    try {
+        var pebType = host.getModuleType("ntdll", "_PEB");
+
+        if (pebType && pebType.fields && pebType.fields.OSMajorVersion) {
+            at.major = pebType.fields.OSMajorVersion.offset.getLowPart();
+            at.minor = pebType.fields.OSMinorVersion.offset.getLowPart();
+        }
+    } catch (error) {
+        // символов ntdll нет — остаются значения по умолчанию
+    }
+
+    try {
+        var peb = getPebAddress();
+
+        osVersionCache = {
+            major: readUint32(peb.add(at.major)),
+            minor: readUint32(peb.add(at.minor))
+        };
+    } catch (error) {
+        // PEB недоступен — считаем, что формат новый: он наиболее полный
+        osVersionCache = { major: 10, minor: 0 };
+    }
+
+    return osVersionCache;
+}
+
+// Поколение LFH: 7 — Windows 7 (постоянное смещение первого блока, нет
+// BusyBitmap), 8 — Windows 8 (FirstAllocationOffset в UDH), 10 — Windows 10+
+// (EncodedOffsets, BusyBitmap, контрольная сумма блока).
+function lfhGeneration() {
+    var version = getOsVersion();
+
+    if (version.major >= 10) {
+        return 10;
+    }
+
+    return version.major === 6 && version.minor >= 2 ? 8 : 7;
+}
+
 // Смещения полей ntdll для разбора хипов.
 // Берутся из типов ntdll; если символов нет — значения по умолчанию для
 // текущей разрядности.
 function getHeapOffsets(pointerSize) {
     var x64 = pointerSize === 8;
+    var generation = lfhGeneration();
+    var win7 = generation === 7;
 
     var offsets = {
         // _PEB
@@ -505,10 +560,11 @@ function getHeapOffsets(pointerSize) {
         maximumNumberOfHeaps: x64 ? 0xec : 0x8c,
         processHeaps: x64 ? 0xf0 : 0x90,
         // _HEAP
-        heapSignature: x64 ? 0x98 : 0x60,
+        heapSignature: x64 ? (win7 ? 0xa0 : 0x98) : (win7 ? 0x64 : 0x60),
         heapSegmentSignature: x64 ? 0x10 : 0x08,
         heapListEntry: x64 ? 0x188 : 0xdc,
-        heapReadOnly: x64 ? 0x233 : 0x20d,
+        // ReadOnly появился в Windows 10; в старых _HEAP такого поля нет.
+        heapReadOnly: generation < 10 ? -1 : (x64 ? 0x233 : 0x20d),
         // _SEGMENT_HEAP
         segmentSignature: x64 ? 0x10 : 0x08,
         segmentInternalFlags: x64 ? 0x1e : 0x16,
@@ -596,6 +652,12 @@ function isProtectedHeap(address, kind, offsets) {
             address.add(offsets.segmentInternalFlags), 1, 2)[0];
         var value = typeof flags === "number" ? flags : flags.getLowPart();
         return (value >> 1) & 1;
+    }
+
+    // В _HEAP до Windows 10 поля ReadOnly нет: такие кучи не бывают
+    // protected по определению.
+    if (offsets.heapReadOnly < 0) {
+        return false;
     }
 
     var value2 = host.memory.readMemoryValues(
@@ -1060,20 +1122,62 @@ function isNullAddress(value) {
     return value.getHighPart() === 0 && value.getLowPart() === 0;
 }
 
+// 64-битное значение как пара 32-битных половин. Нужно там, где арифметика
+// выходит за 53 бита: адреса, сдвиги, XOR с 40-битными кодовыми словами.
+// BigInt есть только в новом провайдере, поэтому счёт идёт по половинам.
+// Принимает Int64, а на x86 — пришедший из readMemoryValues Number.
+function addressParts(value) {
+    if (typeof value === "number") {
+        return { lo: value >>> 0, hi: 0 };
+    }
+
+    return { lo: value.getLowPart() >>> 0, hi: value.getHighPart() >>> 0 };
+}
+
+function xor32(left, right) {
+    return (left ^ right) >>> 0;
+}
+
+// XOR двух 64-битных значений, заданных половинами.
+function xorParts(left, right) {
+    return { lo: xor32(left.lo, right.lo), hi: xor32(left.hi, right.hi) };
+}
+
+// Логический сдвиг вправо на 4 с переносом из старшей половины в младшую.
+function shiftRight4(value) {
+    return {
+        lo: ((value.lo >>> 4) | (value.hi << 28)) >>> 0,
+        hi: value.hi >>> 4
+    };
+}
+
+// Сдвиг влево на 4 с переносом из младшей половины в старшую.
+function shiftLeft4(value) {
+    return {
+        lo: (value.lo << 4) >>> 0,
+        hi: ((value.hi << 4) | (value.lo >>> 28)) >>> 0
+    };
+}
+
 // Смещения полей для обхода. Берутся из типов ntdll, при отсутствии
 // символов остаются значения для текущей разрядности.
 function getHeapWalkOffsets(pointerSize) {
     var x64 = pointerSize === 8;
+    var generation = lfhGeneration();
+    var win7 = generation === 7;
+    var old = generation < 10;
 
     var offsets = {
         encodeFlagMask: x64 ? 0x07c : 0x04c,
         encoding: x64 ? 0x080 : 0x050,
-        segmentList: x64 ? 0x120 : 0x0a4,
-        virtualAllocdBlocks: x64 ? 0x110 : 0x09c,
-        ucrList: x64 ? 0x0f0 : 0x08c,
-        frontEndHeap: x64 ? 0x198 : 0x0e4,
-        frontEndHeapType: x64 ? 0x1a2 : 0x0ea,
-        totalFreeSize: x64 ? 0x0c0 : 0x084,
+        segmentList: x64 ? (win7 ? 0x128 : 0x120) : (win7 ? 0x0a8 : 0x0a4),
+        virtualAllocdBlocks: x64 ? (win7 ? 0x118 : 0x110) : (win7 ? 0x0a0 : 0x09c),
+        ucrList: x64 ? (win7 ? 0x0f8 : 0x0f0) : (win7 ? 0x090 : 0x08c),
+        frontEndHeap: x64 ? (win7 ? 0x178 : (old ? 0x170 : 0x198))
+                           : (win7 ? 0x0d4 : (old ? 0x0d0 : 0x0e4)),
+        frontEndHeapType: x64 ? (win7 ? 0x182 : (old ? 0x17a : 0x1a2))
+                              : (win7 ? 0x0da : (old ? 0x0d6 : 0x0ea)),
+        totalFreeSize: x64 ? (win7 ? 0x0c8 : 0x0c0) : (win7 ? 0x078 : 0x084),
 
         segmentLink: x64 ? 0x018 : 0x010,
         segmentBase: x64 ? 0x030 : 0x01c,
@@ -1100,22 +1204,28 @@ function getHeapWalkOffsets(pointerSize) {
 
         // _HEAP_USERDATA_HEADER — заголовок данных внутренней LFH-записи.
         // SubSegment (+0) указывает на дескриптор подсегмента, Signature — метка
-        // LFH (0xF0E0D0C0), EncodedOffsets — закодированное смещение первого
-        // блока (RtlpGetFirstBlockAddress).
+        // LFH (0xF0E0D0C0). С Windows 10 здесь же EncodedOffsets — закодированное
+        // смещение первого блока (RtlpGetFirstBlockAddress).
         udhSubSegment: 0x000,
-        udhSignature: x64 ? 0x014 : 0x00c,
+        udhSignature: x64 ? (win7 ? 0x018 : 0x014) : 0x00c,
         udhEncodedOffsets: x64 ? 0x018 : 0x010,
+        // FirstAllocationOffset — смещение первого блока от UDH в Windows 8.
+        // В Windows 10 его заменил EncodedOffsets, в Windows 7 поле отсутствует:
+        // первый блок всегда на UDH + 0x20 / +0x10.
+        udhFirstOffset: x64 ? 0x018 : 0x010,
         // BusyBitmap — _RTL_BITMAP_EX (x64) / _RTL_BITMAP (x86):
         // SizeOfBitMap и Buffer, биты лежат в BitmapData за заголовком.
+        // В Windows 7 битмапа в UDH нет.
         udhBitmapSize: x64 ? 0x020 : 0x014,
         udhBitmapBuffer: x64 ? 0x028 : 0x018,
 
         // _HEAP_SUBSEGMENT — дескриптор подсегмента: BlockSize в гранулах,
         // Flags (младшие 2 бита — крупный резерв, RtlpGetReservedBlockSize)
-        // и BlockCount.
-        subBlockSize: x64 ? 0x024 : 0x014,
-        subFlags: x64 ? 0x026 : 0x016,
-        subBlockCount: x64 ? 0x028 : 0x018,
+        // и BlockCount. В Windows 7 между UserBlocks и BlockSize лежит
+        // _INTERLOCK_SEQ, поэтому смещения другие.
+        subBlockSize: x64 ? (win7 ? 0x018 : 0x024) : (win7 ? 0x010 : 0x014),
+        subFlags: x64 ? (win7 ? 0x01a : 0x026) : (win7 ? 0x012 : 0x016),
+        subBlockCount: x64 ? (win7 ? 0x01c : 0x028) : (win7 ? 0x014 : 0x018),
         subUserBlocks: x64 ? 0x008 : 0x004
     };
 
@@ -1202,6 +1312,10 @@ function getHeapWalkOffsets(pointerSize) {
 }
 
 // LFH-ключ процесса: ntdll!RtlpLFHKey.
+// На x64 это 64-битное значение (в Windows 7 — младшие 32 бита, в Windows 8+
+// старшая половина участвует в декодировании подсегмента); на x86 — dword.
+// Возвращается как {low, high} в 32-битных половинах: сам ключ не влезает
+// в Number, а склеивать его в строку для арифметики неудобно.
 function readLfhKey() {
     var address = tryEvaluateAddress("ntdll!RtlpLFHKey");
 
@@ -1210,7 +1324,17 @@ function readLfhKey() {
     }
 
     try {
-        return heapValue(host.memory.readMemoryValues(address, 1, 4)[0]);
+        if (getPointerSize() === 8) {
+            var words = host.memory.readMemoryValues(address, 2, 4);
+
+            return {
+                low: heapValue(words[0]) >>> 0,
+                high: heapValue(words[1]) >>> 0
+            };
+        }
+
+        return { low: heapValue(host.memory.readMemoryValues(
+            address, 1, 4)[0]) >>> 0, high: 0 };
     } catch (error) {
         return null;
     }
@@ -1716,9 +1840,34 @@ function isLfhInternalBlock(decoded) {
     return decoded.busy && (decoded.flags & LFH_INTERNAL_FLAG) !== 0;
 }
 
-// Смещение первого LFH-блока от _HEAP_USERDATA_HEADER (RtlpGetFirstBlockAddress):
-//   FirstAllocationOffset = LFHKey ^ (UDH & 0xffff) ^ EncodedOffsets, все 16 бит.
+// Ключ печатается без ведущих нулей, как и xorKey: старшая половина только
+// если она не нулевая, младшая — восемью цифрами, чтобы граница половин не
+// размывалась.
+function lfhKeyText(key) {
+    return key.high === 0
+        ? (key.low >>> 0).toString(16)
+        : (key.high >>> 0).toString(16) + hex8(key.low >>> 0);
+}
+
+// Ключ LFH приходит из readLfhKey уже половинами — в Int64 его не завернуть.
+function keyParts(key) {
+    return { lo: key.low >>> 0, hi: key.high >>> 0 };
+}
+
+// Смещение первого LFH-блока от _HEAP_USERDATA_HEADER (RtlpGetFirstBlockAddress).
+// Windows 10: FirstAllocationOffset = LFHKey ^ (UDH & 0xffff) ^ EncodedOffsets,
+//   все 16 бит. Windows 8: FirstAllocationOffset лежит в UDH готовым числом —
+//   ntdll просто прибавляет его к адресу UDH. Windows 7: поля нет, первый блок
+//   всегда на UDH + 0x20 (x64) / +0x10 (x86).
 function lfhFirstOffset(udh, offsets) {
+    if (lfhGeneration() === 7) {
+        return getPointerSize() === 8 ? 0x20 : 0x10;
+    }
+
+    if (lfhGeneration() === 8) {
+        return readUint32(udh.add(offsets.udhFirstOffset)) & 0xffff;
+    }
+
     var encoded = readUint32(udh.add(offsets.udhEncodedOffsets));
     var key = readLfhKey();
     var low = udh.getLowPart() & 0xffff;
@@ -1727,7 +1876,7 @@ function lfhFirstOffset(udh, offsets) {
         return null;
     }
 
-    return ((key ^ low ^ encoded) & 0xffff);
+    return ((key.low ^ low ^ encoded) & 0xffff);
 }
 
 // Размер LFH-блока в байтах (RtlpGetReservedBlockSize). BlockSize хранится
@@ -1753,34 +1902,74 @@ function lfhBlockSize(sub, offsets, granularity) {
     return Math.floor((scaled + page) / granularity) * granularity;
 }
 
-// Проверка контрольной суммы блока LFH (RtlpWalkLFHBlock):
-//   (addr >> 4) ^ codeword ^ heap ^ LFHKey, младшие 16 бит должны быть нулём.
-// На x86 сдвиг 3 и codeword в начале блока; на x64 сдвиг 4 и codeword на +8.
-function lfhChecksumOk(entry, heap, key, is64) {
+// Проверка блока LFH по его кодовому слову.
+//
+// Windows 10 проверяет контрольную сумму (RtlpWalkLFHBlock):
+//   (addr >> 4) ^ dword[addr + 8] ^ heap(low32) ^ LFHKey(low32), младшие
+//   16 бит должны быть нулём. На x86 сдвиг 3, codeword — первый dword.
+//
+// Windows 7 и 8 проверяют не сумму, а адрес: codeword кодирует дескриптор
+// подсегмента, и ((addr ^ heap) >> 4) ^ codeword ^ LFHKey равен его адресу
+// (на x86 без сдвига кучи и с dword вместо 40-битного поля). codeword на x64
+// лежит в qword по +8, но значимы только младшие 40 бит.
+function lfhChecksumOk(entry, heap, key, is64, subSegment) {
     if (key === null || key === undefined) {
         return true;
     }
 
-    var codeword = readUint32(is64 ? entry.add(8) : entry);
+    if (lfhGeneration() === 10) {
+        var folded = xor32((entry.getLowPart() >>> (is64 ? 4 : 3)) >>> 0,
+                           readUint32(is64 ? entry.add(8) : entry));
+        folded = xor32(folded, heap.getLowPart() >>> 0);
+        folded = xor32(folded, key.low);
 
-    if (codeword === null) {
-        return false;
+        return (folded & 0xffff) === 0;
     }
 
-    var shift = is64 ? 4 : 3;
-    var address = entry.getLowPart() >>> shift;
-    var value = (address ^ codeword ^ (heap.getLowPart() >>> 0) ^ key) & 0xffff;
+    var word;
+    var decoded;
 
-    return value === 0;
+    if (is64) {
+        word = {
+            lo: readUint32(entry.add(8)),
+            hi: readUint32(entry.add(12)) & 0xff
+        };
+
+        decoded = shiftLeft4(xorParts(
+            xorParts(shiftRight4(xorParts(addressParts(entry),
+                                          addressParts(heap))), word),
+            keyParts(key)));
+    } else {
+        var plain = xor32((entry.getLowPart() >>> 3) >>> 0, readUint32(entry));
+        plain = xor32(plain, heap.getLowPart() >>> 0);
+        plain = xor32(plain, key.low);
+
+        return plain === (subSegment.getLowPart() >>> 0);
+    }
+
+    var want = addressParts(subSegment);
+
+    return decoded.lo === want.lo && decoded.hi === want.hi;
 }
 
-// Бит занятости в BusyBitmap. Слова — 64-битные на обеих разрядностях:
+// Бит занятости в BusyBitmap.
+//
+// В Windows 10 слова всегда 64-битные на обеих разрядностях:
 // RtlpLowFragHeapAllocFromContext считает слово как index >> 6 и ставит бит
-// командой bts над qword. Значение читается двумя dword'ами, чтобы не
-// зависеть от того, как провайдер отдаёт 8 байт.
+// командой bts над qword. В Windows 7 и 8 слово равно разрядности: на x86
+// там `and ecx,1Fh` и `shl edi,5`, то есть 32-битные слова по 5 бит сдвига.
+// Значение читается двумя dword'ами, чтобы не зависеть от того, как провайдер
+// отдаёт 8 байт.
 function lfhBitmapBit(buffer, index) {
-    var word = buffer.add(Math.floor(index / 64) * 8);
+    var wide = lfhGeneration() === 10 || getPointerSize() === 8;
+    var width = wide ? 64 : 32;
+    var word = buffer.add(Math.floor(index / width) * (wide ? 8 : 4));
     var low = readUint32(word);
+
+    if (!wide) {
+        return (low >>> (index % 32)) & 1;
+    }
+
     var high = readUint32(word.add(4));
     var bit = index % 64;
 
@@ -1890,32 +2079,39 @@ function walkLfhSubsegment(block, blockSize, heap, key, digits, detail, out) {
     }
 
     // Сверка связанных полей UDH и дескриптора: ntdll ведёт их согласованно.
-    var bitmapSize = readUint32(udh.add(offsets.udhBitmapSize));
-    var bitmapBuffer = readPointerAt(udh.add(offsets.udhBitmapBuffer));
-    var userBlocks = readPointerAt(sub.add(offsets.subUserBlocks));
+    // В Windows 7 BusyBitmap в UDH нет, поэтому число блоков сверяется только
+    // с BlockCount дескриптора.
+    var hasBitmap = lfhGeneration() !== 7;
+    var bitmapBuffer = null;
+    var bitmapOk = true;
 
-    if (bitmapSize !== count) {
-        out.error("   lfhSubsegment " + toHexAddress(block, digits) +
-                        ": BusyBitmap.SizeOfBitMap " + bitmapSize +
-                        " differs from BlockCount " + count);
-        result.broken++;
+    if (hasBitmap) {
+        var bitmapSize = readUint32(udh.add(offsets.udhBitmapSize));
+        bitmapBuffer = readPointerAt(udh.add(offsets.udhBitmapBuffer));
+
+        if (bitmapSize !== count) {
+            out.error("   lfhSubsegment " + toHexAddress(block, digits) +
+                            ": BusyBitmap.SizeOfBitMap " + bitmapSize +
+                            " differs from BlockCount " + count);
+            result.broken++;
+        }
+
+        bitmapOk = !isNullAddress(bitmapBuffer) || count === 0;
+
+        if (isNullAddress(bitmapBuffer) && count > 0) {
+            out.error("   lfhSubsegment " + toHexAddress(block, digits) +
+                            ": BusyBitmap.Buffer is NULL");
+            result.broken++;
+        }
     }
+
+    var userBlocks = readPointerAt(sub.add(offsets.subUserBlocks));
 
     if (compareAddress(userBlocks, udh) !== 0) {
         out.error("   lfhSubsegment " + toHexAddress(block, digits) +
                         ": SubSegment.UserBlocks points to " +
                         toHexAddress(userBlocks, digits) +
                         ", expected " + toHexAddress(udh, digits));
-        result.broken++;
-    }
-
-    // Слова битмапа — 64-битные (RtlpLowFragHeapAllocFromContext: shl N,6 и
-    // bts qword) на обеих разрядностях.
-    var bitmapOk = !isNullAddress(bitmapBuffer) || count === 0;
-
-    if (isNullAddress(bitmapBuffer) && count > 0) {
-        out.error("   lfhSubsegment " + toHexAddress(block, digits) +
-                        ": BusyBitmap.Buffer is NULL");
         result.broken++;
     }
 
@@ -1948,18 +2144,22 @@ function walkLfhSubsegment(block, blockSize, heap, key, digits, detail, out) {
 
         var lfhNotes = [];
 
-        // Индекс блока в слове состояния (младшие 16 бит state >> 8).
-        var stored = (heapValue(host.memory.readMemoryValues(
-            entry.add(is64 ? 13 : 5), 1, 2)[0]) >>> 0) & 0xffff;
+        // Индекс блока в слове состояния: младшие 16 бит по +0x0D (x64) и
+        // +0x05 (x86), начиная с Windows 8. В Windows 7 такого поля нет —
+        // ntdll его там не заполняет и не проверяет.
+        if (lfhGeneration() !== 7) {
+            var stored = (heapValue(host.memory.readMemoryValues(
+                entry.add(is64 ? 13 : 5), 1, 2)[0]) >>> 0) & 0xffff;
 
-        if (stored !== index) {
-            lfhNotes.push("    lfhEntry " + toHexAddress(entry, digits) +
-                          ": index " + index.toString(16) +
-                          ", stored " + stored.toString(16));
-            result.broken++;
+            if (stored !== index) {
+                lfhNotes.push("    lfhEntry " + toHexAddress(entry, digits) +
+                              ": index " + index.toString(16) +
+                              ", stored " + stored.toString(16));
+                result.broken++;
+            }
         }
 
-        if (!lfhChecksumOk(entry, heap, key, is64)) {
+        if (!lfhChecksumOk(entry, heap, key, is64, sub)) {
             out.error("    lfhEntry " + toHexAddress(entry, digits) +
                         ": checksum mismatch");
             result.broken++;
@@ -1971,15 +2171,17 @@ function walkLfhSubsegment(block, blockSize, heap, key, digits, detail, out) {
         var busy = unused !== 0;
 
         // Сверка с BusyBitmap: бит занятости должен совпадать с состоянием.
-        // Слова 64-битные, бит = 1 означает занятый блок.
-        var bitmapBusy = lfhBitmapBit(bitmapBuffer, index) !== 0;
+        // Бит = 1 означает занятый блок.
+        if (hasBitmap) {
+            var bitmapBusy = lfhBitmapBit(bitmapBuffer, index) !== 0;
 
-        if (bitmapOk && bitmapBusy !== busy) {
-            lfhNotes.push("    lfhEntry " + toHexAddress(entry, digits) +
-                          ": BusyBitmap says " +
-                          (bitmapBusy ? "busy" : "free") +
-                          ", state says " + (busy ? "busy" : "free"));
-            result.broken++;
+            if (bitmapOk && bitmapBusy !== busy) {
+                lfhNotes.push("    lfhEntry " + toHexAddress(entry, digits) +
+                              ": BusyBitmap says " +
+                              (bitmapBusy ? "busy" : "free") +
+                              ", state says " + (busy ? "busy" : "free"));
+                result.broken++;
+            }
         }
 
         if (busy) {
@@ -2122,7 +2324,7 @@ function reportHeapContents(heap, kind, options, digits, out) {
             : "xorKey unreadable";
 
         heapDetail += " lfhKey " +
-            (lfhKey === null ? "unreadable" : lfhKey.toString(16));
+            (lfhKey === null ? "unreadable" : lfhKeyText(lfhKey));
 
         // Тип печатается только для нетипичных куч: для обычной _HEAP слово
         // "heap" в начале строки избыточно.
@@ -2227,15 +2429,19 @@ function reportHeapContents(heap, kind, options, digits, out) {
     }
 
     // LFH-бакеты: подсегменты, которые не нашлись внутри internal-блоков.
-    try {
-        var typeValue = heapValue(host.memory.readMemoryValues(
-            heap.add(offsets.frontEndHeapType), 1, 1)[0]);
+    // _HEAP_LFH_CONTEXT есть только с Windows 10: в Windows 7 и 8 FrontEndHeap
+    // указывает на другую структуру, и читать её этим кодом нельзя.
+    if (lfhGeneration() === 10) {
+        try {
+            var typeValue = heapValue(host.memory.readMemoryValues(
+                heap.add(offsets.frontEndHeapType), 1, 1)[0]);
 
-        if (typeValue === 2) {
-            walkLfhBuckets(heap, offsets, detail, digits, out);
+            if (typeValue === 2) {
+                walkLfhBuckets(heap, offsets, detail, digits, out);
+            }
+        } catch (error) {
+            out.error(heapLine(1, "lfhBuckets", "", error.message));
         }
-    } catch (error) {
-        out.error(heapLine(1, "lfhBuckets", "", error.message));
     }
 
     if (detail) {
