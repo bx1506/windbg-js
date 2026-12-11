@@ -24,6 +24,8 @@
 //
 // Команда heap: адрес хипа (необязательный).
 //   Без адреса перечисляет все хипы процесса, с адресом разбирает один.
+//   Поддерживает Windows XP/2003, 7, 8 и 10+: формат _HEAP, сегменты,
+//   незакоммиченные диапазоны и LFH выбираются по версии ОС.
 //   -v — подробный разбор: сегменты, блоки, LFH-блоки, виртуальные блоки,
 //        незакоммиченные диапазоны, LFHKey и параметры кодирования.
 //        Без адреса -v разбирает все хипы подряд.
@@ -443,6 +445,17 @@ function readUint32(address) {
     return (typeof value === "number" ? value : value.getLowPart()) >>> 0;
 }
 
+// Читает Uint1B.
+function readUint8(address) {
+    var values = host.memory.readMemoryValues(address, 1, 1);
+
+    if (!values || values.length === 0) {
+        throw new Error("cannot read byte at " + address.toString(16));
+    }
+
+    return heapValue(values[0]) & 0xff;
+}
+
 // Читает указатель и нормализует в Int64 (на x86 приходит Number).
 function readPointerAt(address) {
     var values = host.memory.readMemoryValues(address, 1, getPointerSize());
@@ -533,17 +546,22 @@ function getOsVersion() {
     return osVersionCache;
 }
 
-// Поколение LFH: 7 — Windows 7 (постоянное смещение первого блока, нет
-// BusyBitmap), 8 — Windows 8 (FirstAllocationOffset в UDH), 10 — Windows 10+
+// Поколение формата кучи: 5 — Windows XP/2003 (массив Segments, ранний LFH),
+// 7 — Windows 7 (постоянное смещение первого блока, нет BusyBitmap),
+// 8 — Windows 8 (FirstAllocationOffset в UDH), 10 — Windows 10+
 // (EncodedOffsets, BusyBitmap, контрольная сумма блока).
-function lfhGeneration() {
+function heapGeneration() {
     var version = getOsVersion();
 
     if (version.major >= 10) {
         return 10;
     }
 
-    return version.major === 6 && version.minor >= 2 ? 8 : 7;
+    if (version.major === 6) {
+        return version.minor >= 2 ? 8 : 7;
+    }
+
+    return 5;
 }
 
 // Смещения полей ntdll для разбора хипов.
@@ -551,7 +569,8 @@ function lfhGeneration() {
 // текущей разрядности.
 function getHeapOffsets(pointerSize) {
     var x64 = pointerSize === 8;
-    var generation = lfhGeneration();
+    var generation = heapGeneration();
+    var xp = generation === 5;
     var win7 = generation === 7;
 
     var offsets = {
@@ -559,10 +578,17 @@ function getHeapOffsets(pointerSize) {
         numberOfHeaps: x64 ? 0xe8 : 0x88,
         maximumNumberOfHeaps: x64 ? 0xec : 0x8c,
         processHeaps: x64 ? 0xf0 : 0x90,
-        // _HEAP
-        heapSignature: x64 ? (win7 ? 0xa0 : 0x98) : (win7 ? 0x64 : 0x60),
+        // _HEAP: в XP/2003 Signature лежит сразу после Entry, а не в конце
+        // заголовка, как в Windows 7+.
+        heapSignature: xp
+            ? (x64 ? 0x10 : 0x08)
+            : (x64 ? (win7 ? 0xa0 : 0x98) : (win7 ? 0x64 : 0x60)),
         heapSegmentSignature: x64 ? 0x10 : 0x08,
         heapListEntry: x64 ? 0x188 : 0xdc,
+        // XP/2003 перечисляют сегменты массивом _HEAP.Segments[64];
+        // LastSegmentIndex — последний заполненный индекс.
+        heapSegments: x64 ? 0xa0 : 0x58,
+        heapLastSegmentIndex: x64 ? 0xae3 : 0x587,
         // ReadOnly появился в Windows 10; в старых _HEAP такого поля нет.
         heapReadOnly: generation < 10 ? -1 : (x64 ? 0x233 : 0x20d),
         // _SEGMENT_HEAP
@@ -591,6 +617,8 @@ function getHeapOffsets(pointerSize) {
         useField(heapType, "Signature", "heapSignature");
         useField(heapType, "SegmentSignature", "heapSegmentSignature");
         useField(heapType, "UserContext", "heapListEntry");
+        useField(heapType, "Segments", "heapSegments");
+        useField(heapType, "LastSegmentIndex", "heapLastSegmentIndex");
         useField(heapType, "ReadOnly", "heapReadOnly");
     } catch (error) {
         // символов ntdll нет — остаются значения по умолчанию
@@ -628,9 +656,20 @@ function classifyHeap(address, offsets) {
     var marker;
 
     try {
-        marker = readUint32(address.add(offsets.segmentSignature));
+        // В XP/2003 на +0x10 (x64) / +0x8 (x86) лежит _HEAP.Signature, а не
+        // SegmentSignature: формат заголовка тогда был другим.
+        marker = readUint32(address.add(
+            heapGeneration() === 5
+                ? offsets.heapSignature
+                : offsets.segmentSignature));
     } catch (error) {
         return { kind: "unknown", marker: null, error: error.message };
+    }
+
+    if (heapGeneration() === 5) {
+        return marker === HEAP_SIGNATURE
+            ? { kind: "heap", marker: marker }
+            : { kind: "unknown", marker: marker };
     }
 
     if (marker === HEAP_MARKER) {
@@ -1163,27 +1202,55 @@ function shiftLeft4(value) {
 // символов остаются значения для текущей разрядности.
 function getHeapWalkOffsets(pointerSize) {
     var x64 = pointerSize === 8;
-    var generation = lfhGeneration();
+    var generation = heapGeneration();
+    var xp = generation === 5;
     var win7 = generation === 7;
     var old = generation < 10;
 
     var offsets = {
         encodeFlagMask: x64 ? 0x07c : 0x04c,
         encoding: x64 ? 0x080 : 0x050,
+        // XP/2003: массив сегментов и последний заполненный индекс.
+        heapSegments: x64 ? 0x0a0 : 0x058,
+        heapLastSegmentIndex: x64 ? 0xae3 : 0x587,
         segmentList: x64 ? (win7 ? 0x128 : 0x120) : (win7 ? 0x0a8 : 0x0a4),
-        virtualAllocdBlocks: x64 ? (win7 ? 0x118 : 0x110) : (win7 ? 0x0a0 : 0x09c),
-        ucrList: x64 ? (win7 ? 0x0f8 : 0x0f0) : (win7 ? 0x090 : 0x08c),
-        frontEndHeap: x64 ? (win7 ? 0x178 : (old ? 0x170 : 0x198))
-                           : (win7 ? 0x0d4 : (old ? 0x0d0 : 0x0e4)),
-        frontEndHeapType: x64 ? (win7 ? 0x182 : (old ? 0x17a : 0x1a2))
-                              : (win7 ? 0x0da : (old ? 0x0d6 : 0x0ea)),
-        totalFreeSize: x64 ? (win7 ? 0x0c8 : 0x0c0) : (win7 ? 0x078 : 0x084),
+        // XP/2003: список крупных блоков сразу после AlignMask.
+        virtualAllocdBlocks: xp
+            ? (x64 ? 0x090 : 0x050)
+            : (x64 ? (win7 ? 0x118 : 0x110) : (win7 ? 0x0a0 : 0x09c)),
+        // В XP/2003 незакоммиченные диапазоны лежат в сегменте, а не в куче.
+        ucrList: xp
+            ? -1
+            : (x64 ? (win7 ? 0x0f8 : 0x0f0) : (win7 ? 0x090 : 0x08c)),
+        frontEndHeap: xp
+            ? (x64 ? 0xad8 : 0x580)
+            : (x64 ? (win7 ? 0x178 : (old ? 0x170 : 0x198))
+                   : (win7 ? 0x0d4 : (old ? 0x0d0 : 0x0e4))),
+        frontEndHeapType: xp
+            ? (x64 ? 0xae2 : 0x586)
+            : (x64 ? (win7 ? 0x182 : (old ? 0x17a : 0x1a2))
+                   : (win7 ? 0x0da : (old ? 0x0d6 : 0x0ea))),
+        totalFreeSize: xp
+            ? (x64 ? 0x040 : 0x028)
+            : (x64 ? (win7 ? 0x0c8 : 0x0c0) : (win7 ? 0x078 : 0x084)),
 
         segmentLink: x64 ? 0x018 : 0x010,
-        segmentBase: x64 ? 0x030 : 0x01c,
-        segmentPages: x64 ? 0x038 : 0x020,
-        segmentFirst: x64 ? 0x040 : 0x024,
-        segmentLast: x64 ? 0x048 : 0x028,
+        // Поля _HEAP_SEGMENT в XP/2003 сдвинуты: Entry там 8/16 байт, а не
+        // компактный заголовок с PreviousBlockPrivateData, как в Vista+.
+        segmentBase: xp
+            ? (x64 ? 0x028 : 0x018)
+            : (x64 ? 0x030 : 0x01c),
+        segmentPages: xp
+            ? (x64 ? 0x030 : 0x01c)
+            : (x64 ? 0x038 : 0x020),
+        segmentFirst: xp
+            ? (x64 ? 0x038 : 0x020)
+            : (x64 ? 0x040 : 0x024),
+        segmentLast: xp
+            ? (x64 ? 0x040 : 0x024)
+            : (x64 ? 0x048 : 0x028),
+        // Цепочка _HEAP_UNCOMMMTTED_RANGE: Next +0, Address, Size.
+        segmentUcr: xp ? (x64 ? 0x050 : 0x030) : -1,
 
         vaCommit: x64 ? 0x020 : 0x010,
         vaReserve: x64 ? 0x028 : 0x014,
@@ -1192,8 +1259,18 @@ function getHeapWalkOffsets(pointerSize) {
         // и разбирает общим путём обработки записи.
         vaBusyBlock: x64 ? 0x030 : 0x018,
 
-        ucrAddress: x64 ? 0x020 : 0x010,
-        ucrSize: x64 ? 0x028 : 0x014,
+        // _HEAP_UNCOMMMTTED_RANGE (XP/2003): Address на +ptr, Size на +2ptr.
+        // _HEAP_UCR_DESCRIPTOR (Vista+): Address на +0x20/+0x10.
+        ucrAddress: xp ? pointerSize : (x64 ? 0x020 : 0x010),
+        ucrSize: xp ? (pointerSize * 2) : (x64 ? 0x028 : 0x014),
+
+        // Ранний LFH XP/2003: зона в данных busy-записи. Смещения заданы от
+        // начала данных (entry + гранула), а не от начала записи.
+        xpSignature: 3 * pointerSize,
+        xpFirst: 4 * pointerSize,
+        xpSubFirst: pointerSize,
+        xpSubBlockSize: x64 ? 0x018 : 0x010,
+        xpSubBlockCount: x64 ? 0x01c : 0x014,
 
         lfhBuckets: x64 ? 0x1c0 : 0x180,
         lfhAvailable: x64 ? 0x018 : 0x014,
@@ -1239,6 +1316,8 @@ function getHeapWalkOffsets(pointerSize) {
         var heapType = host.getModuleType("ntdll", "_HEAP");
         useField(heapType, "EncodeFlagMask", "encodeFlagMask");
         useField(heapType, "Encoding", "encoding");
+        useField(heapType, "Segments", "heapSegments");
+        useField(heapType, "LastSegmentIndex", "heapLastSegmentIndex");
         useField(heapType, "SegmentList", "segmentList");
         useField(heapType, "VirtualAllocdBlocks", "virtualAllocdBlocks");
         useField(heapType, "UCRList", "ucrList");
@@ -1256,6 +1335,7 @@ function getHeapWalkOffsets(pointerSize) {
         useField(segmentType, "NumberOfPages", "segmentPages");
         useField(segmentType, "FirstEntry", "segmentFirst");
         useField(segmentType, "LastValidEntry", "segmentLast");
+        useField(segmentType, "UnCommittedRanges", "segmentUcr");
     } catch (error) {
         // символов ntdll нет — остаются значения по умолчанию
     }
@@ -1273,6 +1353,14 @@ function getHeapWalkOffsets(pointerSize) {
         var ucrType = host.getModuleType("ntdll", "_HEAP_UCR_DESCRIPTOR");
         useField(ucrType, "Address", "ucrAddress");
         useField(ucrType, "Size", "ucrSize");
+    } catch (error) {
+        // символов ntdll нет — остаются значения по умолчанию
+    }
+
+    try {
+        var rangeType = host.getModuleType("ntdll", "_HEAP_UNCOMMMTTED_RANGE");
+        useField(rangeType, "Address", "ucrAddress");
+        useField(rangeType, "Size", "ucrSize");
     } catch (error) {
         // символов ntdll нет — остаются значения по умолчанию
     }
@@ -1326,17 +1414,27 @@ function readLfhKey() {
     }
 
     try {
+        var key;
+
         if (getPointerSize() === 8) {
             var words = host.memory.readMemoryValues(address, 2, 4);
 
-            return {
+            key = {
                 low: heapValue(words[0]) >>> 0,
                 high: heapValue(words[1]) >>> 0
             };
+        } else {
+            key = { low: heapValue(host.memory.readMemoryValues(
+                address, 1, 4)[0]) >>> 0, high: 0 };
         }
 
-        return { low: heapValue(host.memory.readMemoryValues(
-            address, 1, 4)[0]) >>> 0, high: 0 };
+        // В XP/2003 нулевой RtlpLFHKey означает, что ключ ещё не задан:
+        // его нужно вывести из зоны.
+        if (heapGeneration() === 5 && key.low === 0 && key.high === 0) {
+            return null;
+        }
+
+        return key;
     } catch (error) {
         return null;
     }
@@ -1349,7 +1447,9 @@ var derivedLfhKey = null;
 
 function cachedLfhKey(heap, offsets, encoding, is64) {
     if (derivedLfhKey === null) {
-        derivedLfhKey = deriveLfhKey(heap, offsets, encoding, is64);
+        derivedLfhKey = heapGeneration() === 5
+            ? deriveXpLfhKey(heap, offsets, is64)
+            : deriveLfhKey(heap, offsets, encoding, is64);
     }
 
     return derivedLfhKey;
@@ -1363,6 +1463,20 @@ function cachedLfhKey(heap, offsets, encoding, is64) {
 // EncodeFlagMask — не ключ, а признак: при нулевой маске блоки не
 // кодируются, поэтому ключ считается нулевым.
 function readHeapEncoding(heap, offsets, is64) {
+    // В XP/2003 _HEAP.Encoding и EncodeFlagMask отсутствуют: заголовки не
+    // кодируются. Ключ печатается нулевым, как и при нулевой маске.
+    if (heapGeneration() === 5) {
+        return {
+            encodeFlagMask: 0,
+            size: 0,
+            previousSize: 0,
+            flags: 0,
+            lowKey: 0,
+            highKey: 0,
+            keyHex: "0"
+        };
+    }
+
     try {
         var mask = readUint32(heap.add(offsets.encodeFlagMask));
         var at = heap.add(offsets.encoding);
@@ -1426,6 +1540,10 @@ function hex8(value) {
 // SmallTagIndex — контрольная сумма заголовка: sizeLo ^ sizeHi ^ Flags
 // (RtlpValidateHeapEntry).
 function decodeHeapEntry(entryAddress, encoding, is64) {
+    if (heapGeneration() === 5) {
+        return decodeXpHeapEntry(entryAddress, is64);
+    }
+
     var words = host.memory.readMemoryValues(entryAddress, is64 ? 4 : 2, 4);
 
     if (!words || words.length < (is64 ? 4 : 2)) {
@@ -1467,6 +1585,62 @@ function decodeHeapEntry(entryAddress, encoding, is64) {
         checksumOk: checksumOk,
         // Для сообщения о расхождении: вычисленное и записанное значения.
         checksum: checksum,
+        tag: tag
+    };
+}
+
+// Заголовок _HEAP_ENTRY в XP/2003. Раскладка другая: Size и PreviousSize
+// занимают один dword, а поля SmallTagIndex/Flags/UnusedBytes/SegmentIndex —
+// второй (x64: dwords по +8/+0xC; x86: по +0/+4). Кодирования и контрольной
+// суммы нет — RtlWalkHeap читает поля напрямую.
+//
+// Если UnusedBytes равен 0xFF, точное значение лежит в конце блока: последний
+// указатель записи (RtlAllocateHeapSlowly). RtlWalkHeap берёт его целиком.
+function decodeXpHeapEntry(entryAddress, is64) {
+    var words = host.memory.readMemoryValues(entryAddress, is64 ? 4 : 2, 4);
+
+    if (!words || words.length < (is64 ? 4 : 2)) {
+        throw new Error("cannot read entry at " + entryAddress.toString(16));
+    }
+
+    var raw = heapValue(is64 ? words[2] : words[0]);
+    var tail = heapValue(is64 ? words[3] : words[1]);
+    var unit = is64 ? 16 : 8;
+
+    var sizeUnits = raw & 0xffff;
+    var prevUnits = (raw >>> 16) & 0xffff;
+    var tag = tail & 0xff;
+    var flags = (tail >>> 8) & 0xff;
+    var unused = (tail >>> 16) & 0xff;
+    var segment = (tail >>> 24) & 0xff;
+    var busy = (flags & 1) !== 0;
+
+    // 0xFF — маркер: реальный UnusedBytes записан в последнем указателе блока.
+    // Для LFH-блока (SegmentIndex 0xFF) размер берётся из подсегмента, но такие
+    // блоки разбирает отдельный обход зоны, а не цепочка записей.
+    if (busy && unused === 0xff && segment !== 0xff && sizeUnits > 0) {
+        try {
+            var tailAddress = entryAddress.add(
+                sizeUnits * unit - getPointerSize());
+            unused = heapValue(readPointerAt(tailAddress)) >>> 0;
+        } catch (error) {
+            // поле недоступно — оставляем маркер
+        }
+    }
+
+    return {
+        size: sizeUnits * unit,
+        prev: prevUnits * unit,
+        flags: flags,
+        // У свободной записи UnusedBytes не имеет смысла: RtlWalkHeap для неё
+        // считает размер как Size, не вычитая поле.
+        unused: busy ? unused : 0,
+        busy: busy,
+        // Бит 0x08 в XP/2003 — не обёртка LFH: ранний LFH живёт в отдельной
+        // зоне, которую ищут по сигнатуре.
+        lfh: false,
+        checksumOk: true,
+        checksum: 0,
         tag: tag
     };
 }
@@ -1517,6 +1691,78 @@ function readUncommittedRanges(heap, offsets) {
         }
     } catch (error) {
         // список недоступен — работаем без пропусков
+    }
+
+    return ranges;
+}
+
+// Сегменты кучи. Vista+ — кольцо _HEAP.SegmentList; XP/2003 — массив
+// _HEAP.Segments[0..LastSegmentIndex]. report получает текст о битом индексе,
+// чтобы вызывающий сам решил, как его напечатать.
+function collectHeapSegments(heap, offsets, report) {
+    if (heapGeneration() !== 5) {
+        return collectList(heap.add(offsets.segmentList),
+                           offsets.segmentLink, 0x1000);
+    }
+
+    var last = readUint8(heap.add(offsets.heapLastSegmentIndex));
+
+    if (last >= 64) {
+        if (report) {
+            report("invalid LastSegmentIndex 0x" + last.toString(16));
+        }
+        last = 63;
+    }
+
+    var result = [];
+    var pointerSize = getPointerSize();
+
+    for (var index = 0; index <= last; index++) {
+        var segment = readPointerAt(heap.add(
+            offsets.heapSegments + index * pointerSize));
+
+        if (isNullAddress(segment)) {
+            break;
+        }
+
+        result.push(segment);
+    }
+
+    return result;
+}
+
+// Незакоммиченные диапазоны сегмента в XP/2003: односвязная цепочка
+// _HEAP_UNCOMMMTTED_RANGE (Next +0, Address, Size). Это не кольцо, поэтому
+// обход заканчивается на NULL.
+function readXpUncommittedRanges(segment, offsets) {
+    var ranges = [];
+
+    try {
+        var current = readPointerAt(segment.add(offsets.segmentUcr));
+        var seen = new Set();
+
+        while (!isNullAddress(current) && ranges.length < 0x1000) {
+            var key = addressKey(current);
+
+            if (seen.has(key)) {
+                break;
+            }
+
+            seen.add(key);
+
+            var start = readPointerAt(current.add(offsets.ucrAddress));
+            var size = readPointerAt(current.add(offsets.ucrSize));
+
+            ranges.push({
+                start: start,
+                end: start.add(size),
+                size: size
+            });
+
+            current = readPointerAt(current);
+        }
+    } catch (error) {
+        // цепочка оборвалась — работаем с прочитанной частью
     }
 
     return ranges;
@@ -1656,6 +1902,11 @@ function walkSegmentEntries(segment, offsets, encoding, ranges, heap, lfhKey,
         return stats;
     }
 
+    // В XP/2003 незакоммиченные диапазоны принадлежат сегменту, а не куче.
+    if (heapGeneration() === 5) {
+        ranges = readXpUncommittedRanges(segment, offsets);
+    }
+
     var segmentText = heapLine(1, "segment", toHexAddress(base, digits),
         "range " + toHexAddress(first, digits) +
         ".." + toHexAddress(last, digits) +
@@ -1752,6 +2003,12 @@ function walkSegmentEntries(segment, offsets, encoding, ranges, heap, lfhKey,
             break;
         }
 
+        // XP/2003: LFH-зона — обычная занятая запись с сигнатурой в данных.
+        var xpZone = heapGeneration() === 5 && decoded.busy
+            ? readXpLfhZone(current, decoded.size, offsets, is64)
+            : null;
+        var lfhContainer = isLfhInternalBlock(decoded) || xpZone !== null;
+
         if (decoded.busy) {
             stats.busy++;
             var usedSize = decoded.size - decoded.unused;
@@ -1775,9 +2032,11 @@ function walkSegmentEntries(segment, offsets, encoding, ranges, heap, lfhKey,
             // contains, а не hits: проверка не должна защёлкивать находку
             // на обёртке — иначе целью станет она, а не блок внутри.
             var insideLfh = out.target !== null &&
-                            isLfhInternalBlock(decoded) &&
+                            lfhContainer &&
                             out.contains(current, decoded.size) &&
-                            lfhCoversTarget(current, out.target, is64);
+                            (xpZone !== null
+                                ? xpCoversTarget(xpZone, out.target)
+                                : lfhCoversTarget(current, out.target, is64));
 
             if (!insideLfh && out.matches(usedSize) &&
                 out.hits(current, decoded.size)) {
@@ -1788,7 +2047,9 @@ function walkSegmentEntries(segment, offsets, encoding, ranges, heap, lfhKey,
                     " used " + padField(5, usedSize) +
                     " (" + hexField(2, decoded.unused) + ")" +
                     (decoded.busy ? " busy" : " free") +
-                    (isLfhInternalBlock(decoded) ? " internal" : "")));
+                    (xpZone !== null
+                        ? " lfhZone"
+                        : (isLfhInternalBlock(decoded) ? " internal" : ""))));
             }
         }
 
@@ -1799,10 +2060,14 @@ function walkSegmentEntries(segment, offsets, encoding, ranges, heap, lfhKey,
             out.error(notes[ni]);
         }
 
-        // LFH-аллокации лежат внутри internal-блока.
-        if (isLfhInternalBlock(decoded)) {
-            var lfhStats = walkLfhSubsegment(
-                current, decoded.size, heap, lfhKey, digits, detail, out);
+        // LFH-аллокации лежат внутри internal-блока (Vista+) или зоны
+        // раннего LFH (XP/2003).
+        if (lfhContainer) {
+            var lfhStats = xpZone !== null
+                ? walkXpLfhZone(current, decoded.size, xpZone,
+                                heap, lfhKey, digits, detail, out)
+                : walkLfhSubsegment(
+                    current, decoded.size, heap, lfhKey, digits, detail, out);
 
             stats.lfhBlocks += lfhStats.blocks;
             stats.lfhBusy += lfhStats.busy;
@@ -1859,7 +2124,138 @@ var LFH_SIGNATURE = 0xf0e0d0c0;
 // LFH-обёртка — занятая запись с флагом 0x08. Флаг сам по себе не признак:
 // у свободной записи он означает декоммиченные страницы.
 function isLfhInternalBlock(decoded) {
-    return decoded.busy && (decoded.flags & LFH_INTERNAL_FLAG) !== 0;
+    // В XP/2003 бит 0x08 у занятой записи не означает LFH-обёртку.
+    return heapGeneration() !== 5 &&
+           decoded.busy && (decoded.flags & LFH_INTERNAL_FLAG) !== 0;
+}
+
+// Ранний LFH XP/2003: зона лежит в данных обычной busy-записи. Смещения
+// (от начала данных = entry + гранула): SubSegment +0, Signature +3*ptr,
+// первый заголовок блока +4*ptr. Дескриптор подсегмента: FirstBlock +ptr,
+// BlockSize +0x10/+0x18, BlockCount +0x14/+0x1C (x86/x64).
+function readXpLfhZone(entry, size, offsets, is64) {
+    var granularity = is64 ? 0x10 : 0x08;
+
+    if (size < granularity + offsets.xpFirst) {
+        return null;
+    }
+
+    try {
+        var data = entry.add(granularity);
+
+        if (readUint32(data.add(offsets.xpSignature)) !== LFH_SIGNATURE) {
+            return null;
+        }
+
+        var sub = readPointerAt(data);
+
+        if (isNullAddress(sub)) {
+            return null;
+        }
+
+        // FirstBlock подсегмента обязан указывать на данные самой зоны.
+        if (compareAddress(readPointerAt(sub.add(offsets.xpSubFirst)), data) !== 0) {
+            return null;
+        }
+
+        return {
+            entry: entry,
+            data: data,
+            sub: sub,
+            step: (readUint32(sub.add(offsets.xpSubBlockSize)) & 0xffff) *
+                  granularity,
+            count: readUint32(sub.add(offsets.xpSubBlockCount)) & 0xffff,
+            headerOffset: granularity + offsets.xpFirst
+        };
+    } catch (error) {
+        return null;
+    }
+}
+
+// Попадает ли адрес в сетку блоков зоны XP/2003.
+function xpCoversTarget(zone, target) {
+    if (zone.step === 0 || zone.count === 0) {
+        return false;
+    }
+
+    var start = zone.entry.add(zone.headerOffset);
+    var end = start.add(zone.step * zone.count);
+
+    return compareAddress(target, start) >= 0 &&
+           compareAddress(target, end) < 0;
+}
+
+// Декодированный SubSegmentCode блока зоны.
+// x86: code ^ (block >> 3) ^ heap ^ key, 32 бита.
+// x64: ((block ^ heap) >> 4) ^ code40 ^ key, затем << 4 — младшие 40 бит
+//      кодового слова (qword по +8).
+function xpBlockSubParts(header, heap, key, is64) {
+    if (!is64) {
+        var value = xor32(readUint32(header),
+                          (header.getLowPart() >>> 3) >>> 0);
+        value = xor32(value, heap.getLowPart() >>> 0);
+        value = xor32(value, key.low);
+
+        return { lo: value, hi: 0 };
+    }
+
+    var code = {
+        lo: readUint32(header.add(8)),
+        hi: readUint32(header.add(12)) & 0xff
+    };
+
+    var term = shiftRight4(xorParts(addressParts(header), addressParts(heap)));
+    term = xorParts(term, code);
+    term = xorParts(term, keyParts(key));
+
+    return shiftLeft4(term);
+}
+
+// Ключ LFH без символа ntdll: первый блок зоны кодирует адрес её
+// подсегмента. Найденное значение проверяется на всех блоках сетки.
+function xpDeriveKeyFromZone(zone, heap, is64) {
+    if (zone.step === 0 || zone.count === 0 || zone.count > 0x1000) {
+        return null;
+    }
+
+    var header = zone.entry.add(zone.headerOffset);
+
+    try {
+        var sub = addressParts(zone.sub);
+        var key;
+
+        if (!is64) {
+            var value = xor32(readUint32(header),
+                              (header.getLowPart() >>> 3) >>> 0);
+            value = xor32(value, heap.getLowPart() >>> 0);
+            value = xor32(value, zone.sub.getLowPart() >>> 0);
+            key = { low: value, high: 0 };
+        } else {
+            var code = {
+                lo: readUint32(header.add(8)),
+                hi: readUint32(header.add(12)) & 0xff
+            };
+
+            var term = shiftRight4(
+                xorParts(addressParts(header), addressParts(heap)));
+            term = xorParts(term, code);
+            term = xorParts(term, shiftRight4(sub));
+            key = { low: term.lo >>> 0, high: term.hi >>> 0 };
+        }
+
+        for (var index = 0; index < zone.count; index++) {
+            var block = zone.entry.add(zone.headerOffset + zone.step * index);
+            var parts = xpBlockSubParts(block, heap, key, is64);
+
+            if (parts.lo !== sub.lo || parts.hi !== sub.hi) {
+                return null;
+            }
+        }
+
+        return key;
+    } catch (error) {
+        return null;
+    }
 }
 
 // Ключ печатается без ведущих нулей, как и xorKey: старшая половина только
@@ -1882,11 +2278,11 @@ function keyParts(key) {
 //   ntdll просто прибавляет его к адресу UDH. Windows 7: поля нет, первый блок
 //   всегда на UDH + 0x20 (x64) / +0x10 (x86).
 function lfhFirstOffset(udh, offsets) {
-    if (lfhGeneration() === 7) {
+    if (heapGeneration() === 7) {
         return getPointerSize() === 8 ? 0x20 : 0x10;
     }
 
-    if (lfhGeneration() === 8) {
+    if (heapGeneration() === 8) {
         return readUint32(udh.add(offsets.udhFirstOffset)) & 0xffff;
     }
 
@@ -1972,7 +2368,7 @@ function lfhChecksum(entry, heap, key, is64, subSegment, udh) {
             : hexField(8, low >>> 0);
     }
 
-    if (lfhGeneration() === 10) {
+    if (heapGeneration() === 10) {
         var codeword = readUint32(is64 ? entry.add(8) : entry);
         var shifted = is64
             ? shiftRight4(addressParts(entry)).lo
@@ -2041,6 +2437,81 @@ function lfhChecksum(entry, heap, key, is64, subSegment, udh) {
     };
 }
 
+// Выводит ключ LFH для XP/2003 без символа ntdll!RtlpLFHKey: ключ вычисляется
+// из первого блока найденной зоны и проверяется на всей сетке.
+function deriveXpLfhKey(heap, offsets, is64) {
+    var segments;
+
+    try {
+        segments = collectHeapSegments(heap, offsets, null);
+    } catch (error) {
+        return null;
+    }
+
+    for (var s = 0; s < segments.length; s++) {
+        var first;
+        var last;
+        var ranges;
+
+        try {
+            first = readPointerAt(segments[s].add(offsets.segmentFirst));
+            last = readPointerAt(segments[s].add(offsets.segmentLast));
+            ranges = readXpUncommittedRanges(segments[s], offsets);
+        } catch (error) {
+            continue;
+        }
+
+        var current = first;
+        var seen = new Set();
+
+        while (compareAddress(current, last) < 0) {
+            var key = addressKey(current);
+
+            if (seen.has(key)) {
+                break;
+            }
+
+            seen.add(key);
+
+            var gap = findUncommittedRange(ranges, current);
+
+            if (gap !== null) {
+                current = gap.end;
+                continue;
+            }
+
+            var decoded;
+
+            try {
+                decoded = decodeHeapEntry(current, null, is64);
+            } catch (error) {
+                break;
+            }
+
+            if (decoded.size === 0) {
+                break;
+            }
+
+            if (decoded.busy) {
+                var zone = readXpLfhZone(
+                    current, decoded.size, offsets, is64);
+
+                if (zone !== null) {
+                    var derived = xpDeriveKeyFromZone(zone, heap, is64);
+
+                    if (derived !== null) {
+                        return derived;
+                    }
+                }
+            }
+
+            current = current.add(decoded.size);
+        }
+    }
+
+    return null;
+}
+
 // Выводит LFH-ключ процесса из первого целого подсегмента.
 //
 // Только Windows 7 и 8: там адрес первого блока известен заранее (константа
@@ -2057,7 +2528,7 @@ function lfhChecksum(entry, heap, key, is64, subSegment, udh) {
 // Возвращает {low, high} или null. Ничего не печатает и кэшем не пользуется:
 // это делает cachedLfhKey.
 function deriveLfhKey(heap, offsets, encoding, is64) {
-    if (lfhGeneration() === 10) {
+    if (heapGeneration() === 10) {
         return null;
     }
 
@@ -2231,7 +2702,7 @@ function deriveKeyFromBlock(block, blockSize, heap, offsets, is64, granularity) 
 // Значение читается двумя dword'ами, чтобы не зависеть от того, как провайдер
 // отдаёт 8 байт.
 function lfhBitmapBit(buffer, index) {
-    var wide = lfhGeneration() === 10 || getPointerSize() === 8;
+    var wide = heapGeneration() === 10 || getPointerSize() === 8;
     var width = wide ? 64 : 32;
     var word = buffer.add(Math.floor(index / width) * (wide ? 8 : 4));
     var low = readUint32(word);
@@ -2351,7 +2822,7 @@ function walkLfhSubsegment(block, blockSize, heap, key, digits, detail, out) {
     // Сверка связанных полей UDH и дескриптора: ntdll ведёт их согласованно.
     // В Windows 7 BusyBitmap в UDH нет, поэтому число блоков сверяется только
     // с BlockCount дескриптора.
-    var hasBitmap = lfhGeneration() !== 7;
+    var hasBitmap = heapGeneration() !== 7;
     var bitmapBuffer = null;
     var bitmapOk = true;
 
@@ -2417,7 +2888,7 @@ function walkLfhSubsegment(block, blockSize, heap, key, digits, detail, out) {
         // Индекс блока в слове состояния: младшие 16 бит по +0x0D (x64) и
         // +0x05 (x86), начиная с Windows 8. В Windows 7 такого поля нет —
         // ntdll его там не заполняет и не проверяет.
-        if (lfhGeneration() !== 7) {
+        if (heapGeneration() !== 7) {
             var stored = (heapValue(host.memory.readMemoryValues(
                 entry.add(is64 ? 13 : 5), 1, 2)[0]) >>> 0) & 0xffff;
 
@@ -2503,6 +2974,185 @@ function walkLfhSubsegment(block, blockSize, heap, key, digits, detail, out) {
 
         if (tail > 0) {
             out.info(4, heapLine(4, "tail", toHexAddress(entry, digits),
+                "0x" + tail.toString(16) + " bytes"));
+        }
+    }
+
+    return result;
+}
+
+// Блоки ранней LFH-зоны XP/2003. Заголовок блока — обычный _HEAP_ENTRY:
+// Size/PreviousSize перекрыты SubSegmentCode, а SmallTagIndex/Flags/
+// UnusedBytes/SegmentIndex лежат в слове +4. Признак блока зоны —
+// SegmentIndex == 0xFF (RtlpWalkLFHBlock).
+//
+// Занятость — младший бит Flags. UnusedBytes == 0xFF означает маркер:
+// точное значение лежит в последнем указателе слота, но ntdll берёт из него
+// только младший байт. Размер сетки не зависит от ключа, поэтому блоки можно
+// перечислять даже без ключа; ключ нужен только для проверки SubSegmentCode.
+function walkXpLfhZone(entry, blockSize, zone, heap, key, digits, detail, out) {
+    var result = { blocks: 0, busy: 0, free: 0, broken: 0,
+                   busySize: 0, freeSize: 0, busyHist: {}, freeHist: {} };
+    var is64 = getPointerSize() === 8;
+    var granularity = is64 ? 0x10 : 0x08;
+    var pointerSize = getPointerSize();
+
+    if (zone.count === 0) {
+        return result;
+    }
+
+    if (zone.count > 0x1000) {
+        out.error("   lfhSubsegment " + toHexAddress(entry, digits) +
+                  ": invalid block count " + zone.count);
+        result.broken++;
+        return result;
+    }
+
+    if (zone.step < granularity) {
+        return result;
+    }
+
+    var headerOffset = zone.headerOffset;
+    var used = headerOffset + zone.step * zone.count;
+
+    if (used > blockSize) {
+        out.error("   lfhSubsegment " + toHexAddress(entry, digits) +
+                  ": blockSize " + zone.step.toString(16) +
+                  " x blockCount " + zone.count.toString(16) +
+                  " overruns entry by 0x" + (used - blockSize).toString(16));
+        result.broken++;
+        return result;
+    }
+
+    if (detail) {
+        out.context(3, heapLine(3, "lfhSubsegment",
+            toHexAddress(entry, digits),
+            "blockSize " + zone.step.toString(16) +
+            " blockCount " + zone.count.toString(16) +
+            " blockOffset " + headerOffset.toString(16)));
+    }
+
+    function partsText(parts) {
+        return is64
+            ? hexField(8, parts.hi) + hexField(8, parts.lo)
+            : hexField(8, parts.lo);
+    }
+
+    var subParts = addressParts(zone.sub);
+    var index = 0;
+    var failed = false;
+
+    while (index < zone.count) {
+        var header = entry.add(headerOffset + zone.step * index);
+        var words;
+
+        try {
+            words = host.memory.readMemoryValues(
+                header, is64 ? 4 : 2, 4);
+
+            if (!words || words.length < (is64 ? 4 : 2)) {
+                throw new Error("short read");
+            }
+        } catch (error) {
+            out.error("    lfhEntry " + toHexAddress(header, digits) +
+                      ": cannot read");
+            result.broken++;
+            failed = true;
+            break;
+        }
+
+        var tail = heapValue(is64 ? words[3] : words[1]);
+        var flags = (tail >>> 8) & 0xff;
+        var unusedField = (tail >>> 16) & 0xff;
+        var segment = (tail >>> 24) & 0xff;
+        var busy = (flags & 1) !== 0;
+        var notes = [];
+
+        if (segment !== 0xff) {
+            notes.push("    lfhEntry " + toHexAddress(header, digits) +
+                       ": invalid LFH marker 0x" + hexField(2, segment));
+            result.broken++;
+        }
+
+        if (key !== null && key !== undefined) {
+            try {
+                var decoded = xpBlockSubParts(header, heap, key, is64);
+
+                if (decoded.lo !== subParts.lo || decoded.hi !== subParts.hi) {
+                    notes.push("    lfhEntry " + toHexAddress(header, digits) +
+                               ": invalid block code, expected " +
+                               partsText(subParts) + ", actual " +
+                               partsText(decoded));
+                    result.broken++;
+                }
+            } catch (error) {
+                notes.push("    lfhEntry " + toHexAddress(header, digits) +
+                           ": cannot decode block code");
+                result.broken++;
+            }
+        }
+
+        var unused = 0;
+        var usedSize;
+
+        if (busy) {
+            unused = unusedField;
+
+            if (unused >= 0xff) {
+                try {
+                    // ntdll читает последний указатель слота, но использует
+                    // только младший байт (RtlpWalkLFHBlock).
+                    var raw = readPointerAt(
+                        header.add(zone.step - pointerSize));
+                    unused = heapValue(raw) & 0xff;
+                } catch (error) {
+                    // поле недоступно — оставляем маркер
+                }
+            }
+
+            usedSize = zone.step - unused;
+
+            if (usedSize < 0) {
+                usedSize = 0;
+            }
+
+            result.busy++;
+            result.busySize += usedSize;
+            bumpSize(result.busyHist, usedSize);
+        } else {
+            // У свободного блока UnusedBytes не участвует: как и для обычных
+            // записей, used равен полному размеру слота.
+            usedSize = zone.step;
+            result.free++;
+            result.freeSize += usedSize;
+            bumpSize(result.freeHist, usedSize);
+        }
+
+        result.blocks++;
+
+        if (detail && !out.exhausted() && out.matches(usedSize) &&
+            out.hits(header, zone.step)) {
+            out.final(4, heapLine(4, "lfhEntry",
+                toHexAddress(header, digits),
+                "index " + padField(3, index) +
+                " used " + padField(5, usedSize) +
+                " (" + hexField(2, unused) + ")" +
+                (busy ? " busy" : " free")));
+        }
+
+        for (var ni = 0; ni < notes.length; ni++) {
+            out.error(notes[ni]);
+        }
+
+        index++;
+    }
+
+    if (!failed && index === zone.count && out.filter === null) {
+        var tail = blockSize - used;
+
+        if (tail > 0) {
+            out.info(4, heapLine(4, "tail",
+                toHexAddress(entry.add(used), digits),
                 "0x" + tail.toString(16) + " bytes"));
         }
     }
@@ -2596,10 +3246,10 @@ function reportHeapContents(heap, kind, options, digits, out) {
     var encoding = readHeapEncoding(heap, offsets, is64);
     var lfhKey = readLfhKey();
 
-    // Символа ntdll!RtlpLFHKey может не быть. В Windows 7 и 8 ключ выводится
-    // из первого целого подсегмента: там адрес первого блока не зависит от
-    // ключа. Попытка одна на процесс и только для этих версий.
-    if (lfhKey === null && kind === "heap" && lfhGeneration() < 10) {
+    // Символа ntdll!RtlpLFHKey может не быть. В Windows 7, 8 и XP/2003 ключ
+    // выводится из самих блоков: там адрес первого блока не зависит от ключа.
+    // В Windows 10 так нельзя — смещение первого блока зашифровано.
+    if (lfhKey === null && kind === "heap" && heapGeneration() < 10) {
         lfhKey = cachedLfhKey(heap, offsets, encoding, is64);
     }
 
@@ -2634,12 +3284,16 @@ function reportHeapContents(heap, kind, options, digits, out) {
         return { problems: 0 };
     }
 
-    var ranges = readUncommittedRanges(heap, offsets);
+    // XP/2003 хранят UCR в сегментах; для остальных версий — одно кольцо кучи.
+    var ranges = heapGeneration() === 5
+        ? []
+        : readUncommittedRanges(heap, offsets);
     var segments;
 
     try {
-        segments = collectList(heap.add(offsets.segmentList),
-                               offsets.segmentLink, 0x1000);
+        segments = collectHeapSegments(heap, offsets, function (text) {
+            out.error(heapLine(1, "segments", "", text));
+        });
     } catch (error) {
         out.error(heapLine(1, "segments", "",
             "cannot read segment list: " + error.message));
@@ -2719,7 +3373,7 @@ function reportHeapContents(heap, kind, options, digits, out) {
     // LFH-бакеты: подсегменты, которые не нашлись внутри internal-блоков.
     // _HEAP_LFH_CONTEXT есть только с Windows 10: в Windows 7 и 8 FrontEndHeap
     // указывает на другую структуру, и читать её этим кодом нельзя.
-    if (lfhGeneration() === 10) {
+    if (heapGeneration() === 10) {
         try {
             var typeValue = heapValue(host.memory.readMemoryValues(
                 heap.add(offsets.frontEndHeapType), 1, 1)[0]);
