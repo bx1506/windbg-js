@@ -1454,8 +1454,8 @@ function decodeHeapEntry(entryAddress, encoding, is64) {
 
     // SmallTagIndex == sizeLo ^ sizeHi ^ Flags (RtlpValidateHeapEntry).
     // При нулевой маске блоки не кодируются и проверка не применяется.
-    var checksumOk = !encoded ||
-        (((sizeUnits & 0xff) ^ ((sizeUnits >>> 8) & 0xff) ^ flags) & 0xff) === tag;
+    var checksum = ((sizeUnits & 0xff) ^ ((sizeUnits >>> 8) & 0xff) ^ flags) & 0xff;
+    var checksumOk = !encoded || checksum === tag;
 
     return {
         size: sizeUnits * unit,
@@ -1464,7 +1464,10 @@ function decodeHeapEntry(entryAddress, encoding, is64) {
         unused: unused,
         busy: (flags & 1) !== 0,
         lfh: (unused & 0x80) !== 0,
-        checksumOk: checksumOk
+        checksumOk: checksumOk,
+        // Для сообщения о расхождении: вычисленное и записанное значения.
+        checksum: checksum,
+        tag: tag
     };
 }
 
@@ -1729,8 +1732,12 @@ function walkSegmentEntries(segment, offsets, encoding, ranges, heap, lfhKey,
         // Контрольная сумма заголовка: SmallTagIndex == sizeLo ^ sizeHi ^ Flags.
         if (!decoded.checksumOk) {
             notes.push("  entry " + toHexAddress(current, digits) +
-                       ": broken checksum, size=0x" +
-                       decoded.size.toString(16) +
+                       ": broken checksum, expected " +
+                       hexField(2, decoded.checksum) +
+                       ", actual " + hexField(2, decoded.tag) +
+                       ", diff " +
+                       hexField(2, decoded.checksum ^ decoded.tag) +
+                       ", size=0x" + decoded.size.toString(16) +
                        " flags " + decoded.flags.toString(16));
             stats.broken++;
         }
@@ -1919,52 +1926,119 @@ function lfhBlockSize(sub, offsets, granularity) {
 
 // Проверка блока LFH по его кодовому слову.
 //
-// Windows 10 проверяет контрольную сумму (RtlpWalkLFHBlock):
-//   (addr >> 4) ^ dword[addr + 8] ^ heap(low32) ^ LFHKey(low32), младшие
-//   16 бит должны быть нулём. На x86 сдвиг 3, codeword — первый dword.
+// Windows 10 проверяет контрольную сумму (RtlpWalkLFHBlock): младшие 16 бит
+// выражения   (addr >> 4) ^ codeword ^ heap(low32) ^ LFHKey(low32)
+// должны быть нулём. На x86 сдвиг 3, codeword — первый dword.
+//
+// В ntdll это именно `test ax,ax`, но проверка слабее заложенного в формат:
+// в переполнение адреса маскируется битами, взятыми из смещения блока от
+// _HEAP_USERDATA_HEADER (RtlpGetOffsetFromLfhBlock):
+//   offset = ((addr - udh) & 0xfffff) << 12  (x86: << 13),
+// и это ровно те биты 16..31, которые проверка по маске 0xffff пропускает.
+// Поэтому сверяем выражение с offset целиком: настоящий блок даёт точное
+// равенство, а повреждённый код или чужая позиция в сетке — нет.
+// Проверено на 17763 и 26100 (x86/x64): оба критерия совпадают на всех
+// блоках, полное сравнение ошибок не даёт.
 //
 // Windows 7 и 8 проверяют не сумму, а адрес: codeword кодирует дескриптор
 // подсегмента, и ((addr ^ heap) >> 4) ^ codeword ^ LFHKey равен его адресу
 // (на x86 без сдвига кучи и с dword вместо 40-битного поля). codeword на x64
 // лежит в qword по +8, но значимы только младшие 40 бит.
-function lfhChecksumOk(entry, heap, key, is64, subSegment) {
+//
+// Проверка возвращает подробности расхождения — их печатает walkLfhSubsegment.
+function lfhChecksumOk(entry, heap, key, is64, subSegment, udh) {
+    return lfhChecksum(entry, heap, key, is64, subSegment, udh).ok;
+}
+
+// То же, но с подробностями для сообщения о расхождении:
+// { ok, expected, actual, diff } — уже готовые hex-строки. expected — то, что
+// должно стоять в кодовом слове, actual — прочитанное, diff — их XOR.
+//
+// Ширина строк зависит от смысла сравнения: на Windows 10 сравниваются
+// 32-битные кодовые слова, поэтому 8 знаков; на Windows 7 и 8 — адреса
+// дескриптора подсегмента, поэтому ширина указателя.
+function lfhChecksum(entry, heap, key, is64, subSegment, udh) {
     if (key === null || key === undefined) {
-        return true;
+        return { ok: true };
+    }
+
+    function word(value) {
+        return hexField(8, value >>> 0);
+    }
+
+    function address(high, low) {
+        return is64
+            ? hexField(8, high >>> 0) + hexField(8, low >>> 0)
+            : hexField(8, low >>> 0);
     }
 
     if (lfhGeneration() === 10) {
-        var folded = xor32((entry.getLowPart() >>> (is64 ? 4 : 3)) >>> 0,
-                           readUint32(is64 ? entry.add(8) : entry));
+        var codeword = readUint32(is64 ? entry.add(8) : entry);
+        var shifted = is64
+            ? shiftRight4(addressParts(entry)).lo
+            : ((entry.getLowPart() >>> 3) >>> 0);
+
+        var folded = xor32(shifted, codeword);
         folded = xor32(folded, heap.getLowPart() >>> 0);
         folded = xor32(folded, key.low);
 
-        return (folded & 0xffff) === 0;
+        // Смещение блока от начала сетки: старшие 20 бит, сдвинутые в 12..31.
+        var offset = entry.subtract(udh).getLowPart() >>> 0;
+        var term = is64
+            ? ((offset & 0xfffff) * 0x1000) >>> 0
+            : ((offset & 0xfffff) * 0x2000) >>> 0;
+
+        // expected и actual — кодовые слова: так сообщение не требует
+        // пересчёта в голове. Проверка эквивалентна
+        // folded === term, потому что expected = folded ^ term ^ codeword.
+        var want = xor32(xor32(shifted, term),
+                         xor32(heap.getLowPart() >>> 0, key.low));
+
+        return {
+            ok: folded === term,
+            expected: word(want),
+            actual: word(codeword),
+            diff: word(xor32(codeword, want))
+        };
     }
 
-    var word;
+    var code;
     var decoded;
 
     if (is64) {
-        word = {
+        code = {
             lo: readUint32(entry.add(8)),
             hi: readUint32(entry.add(12)) & 0xff
         };
 
         decoded = shiftLeft4(xorParts(
             xorParts(shiftRight4(xorParts(addressParts(entry),
-                                          addressParts(heap))), word),
+                                          addressParts(heap))), code),
             keyParts(key)));
     } else {
         var plain = xor32((entry.getLowPart() >>> 3) >>> 0, readUint32(entry));
         plain = xor32(plain, heap.getLowPart() >>> 0);
         plain = xor32(plain, key.low);
 
-        return plain === (subSegment.getLowPart() >>> 0);
+        var want32 = subSegment.getLowPart() >>> 0;
+
+        return {
+            ok: plain === want32,
+            expected: address(0, want32),
+            actual: address(0, plain),
+            diff: address(0, xor32(plain, want32))
+        };
     }
 
-    var want = addressParts(subSegment);
+    var want64 = addressParts(subSegment);
 
-    return decoded.lo === want.lo && decoded.hi === want.hi;
+    return {
+        ok: decoded.lo === want64.lo && decoded.hi === want64.hi,
+        expected: address(want64.hi, want64.lo),
+        actual: address(decoded.hi, decoded.lo),
+        diff: address(xor32(decoded.hi, want64.hi),
+                      xor32(decoded.lo, want64.lo))
+    };
 }
 
 // Выводит LFH-ключ процесса из первого целого подсегмента.
@@ -2137,7 +2211,7 @@ function deriveKeyFromBlock(block, blockSize, heap, offsets, is64, granularity) 
         var at = entry.add(step * i);
 
         try {
-            if (!lfhChecksumOk(at, heap, key, is64, sub)) {
+            if (!lfhChecksumOk(at, heap, key, is64, sub, udh)) {
                 return null;
             }
         } catch (error) {
@@ -2355,9 +2429,13 @@ function walkLfhSubsegment(block, blockSize, heap, key, digits, detail, out) {
             }
         }
 
-        if (!lfhChecksumOk(entry, heap, key, is64, sub)) {
+        var check = lfhChecksum(entry, heap, key, is64, sub, udh);
+
+        if (!check.ok) {
             out.error("    lfhEntry " + toHexAddress(entry, digits) +
-                        ": checksum mismatch");
+                        ": checksum mismatch, expected " + check.expected +
+                        ", actual " + check.actual +
+                        ", diff " + check.diff);
             result.broken++;
             failed = true;
             break;
@@ -2487,7 +2565,11 @@ function checkVirtualBlock(node, offsets, encoding, commitSize, digits, out) {
     }
 
     if (!decoded.checksumOk) {
-        fail("BusyBlock checksum mismatch: size " + decoded.size.toString(16) +
+        fail("BusyBlock checksum mismatch, expected " +
+             hexField(2, decoded.checksum) +
+             ", actual " + hexField(2, decoded.tag) +
+             ", diff " + hexField(2, decoded.checksum ^ decoded.tag) +
+             ", size " + decoded.size.toString(16) +
              " flags " + decoded.flags.toString(16));
     }
 
