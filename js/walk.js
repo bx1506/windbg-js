@@ -2382,8 +2382,8 @@ function lfhBlockSize(sub, offsets, granularity) {
 // лежит в qword по +8, но значимы только младшие 40 бит.
 //
 // Проверка возвращает подробности расхождения — их печатает walkLfhSubsegment.
-function lfhChecksumOk(entry, heap, key, is64, subSegment, udh) {
-    return lfhChecksum(entry, heap, key, is64, subSegment, udh).ok;
+function lfhChecksumOk(entry, heap, key, is64, subSegment, udh, code) {
+    return lfhChecksum(entry, heap, key, is64, subSegment, udh, code).ok;
 }
 
 // То же, но с подробностями для сообщения о расхождении:
@@ -2393,7 +2393,10 @@ function lfhChecksumOk(entry, heap, key, is64, subSegment, udh) {
 // Ширина строк зависит от смысла сравнения: на Windows 10 сравниваются
 // 32-битные кодовые слова, поэтому 8 знаков; на Windows 7 и 8 — адреса
 // дескриптора подсегмента, поэтому ширина указателя.
-function lfhChecksum(entry, heap, key, is64, subSegment, udh) {
+//
+// code — уже прочитанное кодовое слово {lo, hi}; walkLfhSubsegment берёт его
+// из общего чтения заголовка блока, чтобы не делать отдельный readMemory.
+function lfhChecksum(entry, heap, key, is64, subSegment, udh, code) {
     if (key === null || key === undefined) {
         return { ok: true };
     }
@@ -2409,7 +2412,9 @@ function lfhChecksum(entry, heap, key, is64, subSegment, udh) {
     }
 
     if (heapGeneration() === 10) {
-        var codeword = readUint32(is64 ? entry.add(8) : entry);
+        var codeword = code
+            ? code.lo
+            : readUint32(is64 ? entry.add(8) : entry);
         var shifted = is64
             ? shiftRight4(addressParts(entry)).lo
             : ((entry.getLowPart() >>> 3) >>> 0);
@@ -2438,21 +2443,24 @@ function lfhChecksum(entry, heap, key, is64, subSegment, udh) {
         };
     }
 
-    var code;
     var decoded;
 
     if (is64) {
-        code = {
-            lo: readUint32(entry.add(8)),
-            hi: readUint32(entry.add(12)) & 0xff
-        };
+        if (!code) {
+            code = {
+                lo: readUint32(entry.add(8)),
+                hi: readUint32(entry.add(12)) & 0xff
+            };
+        }
 
         decoded = shiftLeft4(xorParts(
             xorParts(shiftRight4(xorParts(addressParts(entry),
                                           addressParts(heap))), code),
             keyParts(key)));
     } else {
-        var plain = xor32((entry.getLowPart() >>> 3) >>> 0, readUint32(entry));
+        var plain = xor32(
+            (entry.getLowPart() >>> 3) >>> 0,
+            code ? code.lo : readUint32(entry));
         plain = xor32(plain, heap.getLowPart() >>> 0);
         plain = xor32(plain, key.low);
 
@@ -2733,25 +2741,38 @@ function deriveKeyFromBlock(block, blockSize, heap, offsets, is64, granularity) 
     return key;
 }
 
-// Бит занятости в BusyBitmap.
+// BusyBitmap читается один раз на подсегмент, а не по слову на каждый блок.
 //
 // В Windows 10 слова всегда 64-битные на обеих разрядностях:
 // RtlpLowFragHeapAllocFromContext считает слово как index >> 6 и ставит бит
 // командой bts над qword. В Windows 7 и 8 слово равно разрядности: на x86
 // там `and ecx,1Fh` и `shl edi,5`, то есть 32-битные слова по 5 бит сдвига.
-// Значение читается двумя dword'ами, чтобы не зависеть от того, как провайдер
-// отдаёт 8 байт.
-function lfhBitmapBit(buffer, index) {
+// Биты читаются dword'ами и разбираются по половинам, чтобы не зависеть от
+// того, как провайдер отдаёт 8 байт.
+function readLfhBitmap(buffer, count) {
     var wide = heapGeneration() === 10 || getPointerSize() === 8;
     var width = wide ? 64 : 32;
-    var word = buffer.add(Math.floor(index / width) * (wide ? 8 : 4));
-    var low = readUint32(word);
+    var words = Math.ceil(count / width);
+    var dwords = words * (wide ? 2 : 1);
+    var values = host.memory.readMemoryValues(buffer, dwords, 4);
 
-    if (!wide) {
-        return (low >>> (index % 32)) & 1;
+    if (!values || values.length < dwords) {
+        return null;
     }
 
-    var high = readUint32(word.add(4));
+    return { wide: wide, width: width, values: values };
+}
+
+function lfhBitmapBit(bitmap, index) {
+    var word = Math.floor(index / bitmap.width);
+
+    if (!bitmap.wide) {
+        var only = heapValue(bitmap.values[word]) >>> 0;
+        return (only >>> (index % 32)) & 1;
+    }
+
+    var low = heapValue(bitmap.values[word * 2]) >>> 0;
+    var high = heapValue(bitmap.values[word * 2 + 1]) >>> 0;
     var bit = index % 64;
 
     return bit < 32
@@ -2765,7 +2786,6 @@ function walkLfhSubsegment(block, blockSize, heap, key, digits, detail, out) {
     var is64 = getPointerSize() === 8;
     var offsets = getHeapWalkOffsets(getPointerSize());
     var granularity = is64 ? 0x10 : 0x08;
-    var stateOffset = is64 ? 0x0f : 0x07;
     var udh = block.add(granularity);
 
     // Признак подсегмента — сигнатура в _HEAP_USERDATA_HEADER.
@@ -2864,6 +2884,7 @@ function walkLfhSubsegment(block, blockSize, heap, key, digits, detail, out) {
     // с BlockCount дескриптора.
     var hasBitmap = heapGeneration() !== 7;
     var bitmapBuffer = null;
+    var bitmap = null;
     var bitmapOk = true;
 
     if (hasBitmap) {
@@ -2883,6 +2904,19 @@ function walkLfhSubsegment(block, blockSize, heap, key, digits, detail, out) {
             out.error("   lfhSubsegment " + toHexAddress(block, digits) +
                             ": BusyBitmap.Buffer is NULL");
             result.broken++;
+        } else if (count > 0) {
+            try {
+                bitmap = readLfhBitmap(bitmapBuffer, count);
+            } catch (error) {
+                bitmap = null;
+            }
+
+            if (bitmap === null) {
+                out.error("   lfhSubsegment " + toHexAddress(block, digits) +
+                                ": cannot read BusyBitmap");
+                result.broken++;
+                bitmapOk = false;
+            }
         }
     }
 
@@ -2901,11 +2935,17 @@ function walkLfhSubsegment(block, blockSize, heap, key, digits, detail, out) {
     var failed = false;
 
     while (index < count) {
-        var state;
+        // Кодовое слово, индекс и состояние лежат в одном заголовке:
+        // одно чтение вместо трёх отдельных.
+        var words;
 
         try {
-            state = heapValue(host.memory.readMemoryValues(
-                entry.add(stateOffset), 1, 1)[0]);
+            words = host.memory.readMemoryValues(
+                entry, is64 ? 4 : 2, 4);
+
+            if (!words || words.length < (is64 ? 4 : 2)) {
+                throw new Error("short read");
+            }
         } catch (error) {
             out.error("    lfhEntry " + toHexAddress(entry, digits) +
                         ": cannot read");
@@ -2913,6 +2953,14 @@ function walkLfhSubsegment(block, blockSize, heap, key, digits, detail, out) {
             failed = true;
             break;
         }
+
+        var code = {
+            lo: heapValue(is64 ? words[2] : words[0]),
+            hi: is64 ? (heapValue(words[3]) & 0xff) : 0
+        };
+        var tail = heapValue(is64 ? words[3] : words[1]);
+        var state = (tail >>> 24) & 0xff;
+        var stored = (tail >>> 8) & 0xffff;
 
         if ((state & 0x80) === 0) {
             out.error("    lfhEntry " + toHexAddress(entry, digits) +
@@ -2928,19 +2976,14 @@ function walkLfhSubsegment(block, blockSize, heap, key, digits, detail, out) {
         // Индекс блока в слове состояния: младшие 16 бит по +0x0D (x64) и
         // +0x05 (x86), начиная с Windows 8. В Windows 7 такого поля нет —
         // ntdll его там не заполняет и не проверяет.
-        if (heapGeneration() !== 7) {
-            var stored = (heapValue(host.memory.readMemoryValues(
-                entry.add(is64 ? 13 : 5), 1, 2)[0]) >>> 0) & 0xffff;
-
-            if (stored !== index) {
-                lfhNotes.push("    lfhEntry " + toHexAddress(entry, digits) +
-                              ": index " + index.toString(16) +
-                              ", stored " + stored.toString(16));
-                result.broken++;
-            }
+        if (heapGeneration() !== 7 && stored !== index) {
+            lfhNotes.push("    lfhEntry " + toHexAddress(entry, digits) +
+                          ": index " + index.toString(16) +
+                          ", stored " + stored.toString(16));
+            result.broken++;
         }
 
-        var check = lfhChecksum(entry, heap, key, is64, sub, udh);
+        var check = lfhChecksum(entry, heap, key, is64, sub, udh, code);
 
         if (!check.ok) {
             out.error("    lfhEntry " + toHexAddress(entry, digits) +
@@ -2957,10 +3000,10 @@ function walkLfhSubsegment(block, blockSize, heap, key, digits, detail, out) {
 
         // Сверка с BusyBitmap: бит занятости должен совпадать с состоянием.
         // Бит = 1 означает занятый блок.
-        if (hasBitmap) {
-            var bitmapBusy = lfhBitmapBit(bitmapBuffer, index) !== 0;
+        if (hasBitmap && bitmapOk && bitmap !== null) {
+            var bitmapBusy = lfhBitmapBit(bitmap, index) !== 0;
 
-            if (bitmapOk && bitmapBusy !== busy) {
+            if (bitmapBusy !== busy) {
                 lfhNotes.push("    lfhEntry " + toHexAddress(entry, digits) +
                               ": BusyBitmap says " +
                               (bitmapBusy ? "busy" : "free") +
