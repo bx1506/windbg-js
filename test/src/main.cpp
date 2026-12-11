@@ -11,7 +11,10 @@
 #include <string>
 #include <vector>
 
+// MSVC подключает библиотеку директивой, MinGW — флагом -ldbghelp.
+#if defined(_MSC_VER)
 #pragma comment(lib, "dbghelp.lib")
+#endif
 
 namespace {
 
@@ -27,11 +30,12 @@ constexpr std::uint32_t kSignatureBase = 0xFEDCBA00u;
 constexpr std::size_t kExtraHeapCount = 20;
 
 std::wstring architecture_name() {
-#if defined(_M_X64)
+    // _M_* определяет MSVC, __*__ — GCC/MinGW.
+#if defined(_M_X64) || defined(__x86_64__)
     return L"x64";
-#elif defined(_M_IX86)
+#elif defined(_M_IX86) || defined(__i386__)
     return L"x86";
-#elif defined(_M_ARM64)
+#elif defined(_M_ARM64) || defined(__aarch64__)
     return L"arm64";
 #else
     return L"unknown";
@@ -367,10 +371,10 @@ HANDLE create_lfh_heap(heap_guard& guard) {
     }
 
     // Забор ставится до заполнения: иначе куча успеет вырасти непрерывно.
-    if (!guard.install(heap)) {
-        throw std::runtime_error("heap_guard install failed, error " +
-                                 std::to_string(GetLastError()));
-    }
+    // Если страницу зарезервировать не удалось (на XP раскладка адресов
+    // другая, да и на новых системах место может быть занято), это не
+    // ошибка: куча просто вырастет обычным образом.
+    guard.install(heap);
 
     fill_heap(heap);
     return heap;
@@ -403,10 +407,15 @@ std::wstring own_path() {
     return std::wstring(buffer.data(), size);
 }
 
-// Перезапуск себя с пустым блоком окружения и минимальной командной строкой.
-// Окружение родителя (пути профиля, токены CI, прочие переменные) в дочерний
-// процесс не попадает: lpEnvironment указывает на блок из двух NUL, а не NULL,
-// иначе Windows скопировала бы окружение вызывающего.
+// Перезапуск себя с минимальным блоком окружения и минимальной командной
+// строкой. Окружение родителя (пути профиля, токены CI, прочие переменные) в
+// дочерний процесс не попадает: lpEnvironment указывает на собственный блок,
+// а не NULL, иначе Windows скопировала бы окружение вызывающего.
+//
+// На NT 5.x (XP/2003) msvcrt при пустом блоке окружения возвращает
+// envp == NULL, и CRT завершается с R6008 ("not enough space for arguments")
+// ещё до wmain. Поэтому там передаётся одна синтетическая переменная
+// TEST_DUMP=1; на новых системах блок остаётся пустым.
 //
 // Ограничение: ImagePathName и CommandLine ядро заполняет само, поэтому путь
 // к exe в дампе неизбежен. Для запуска используйте нейтральный каталог.
@@ -418,8 +427,14 @@ int run_child() {
     std::vector<wchar_t> command_line(line.begin(), line.end());
     command_line.push_back(L'\0');
 
-    // Пустой блок окружения: две NUL подряд, без единой переменной.
+    // Пустой блок: две NUL подряд, без единой переменной.
     const wchar_t empty_environment[] = {L'\0', L'\0'};
+
+    // Блок для NT 5.x: одна безвредная переменная, чтобы envp не был NULL.
+    const wchar_t nt5_environment[] = L"TEST_DUMP=1\0";
+
+    const bool is_nt5 = os_version().major == 5;
+    const wchar_t* environment = is_nt5 ? nt5_environment : empty_environment;
 
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
@@ -433,7 +448,7 @@ int run_child() {
         nullptr,
         FALSE, // не наследовать handle'ы
         CREATE_UNICODE_ENVIRONMENT,
-        const_cast<wchar_t*>(empty_environment),
+        const_cast<wchar_t*>(environment),
         nullptr, // рабочая папка не передаётся
         &startup,
         &process);
@@ -470,14 +485,14 @@ int run_test() {
         }
 
         // Куча по умолчанию, созданная без флагов.
-        const HANDLE plain_heap = create_heap(0, 0, 0);
+        [[maybe_unused]] const HANDLE plain_heap = create_heap(0, 0, 0);
 
         // Куча без сериализации: в дампе у неё другой набор флагов.
-        const HANDLE no_serialize_heap = create_heap(HEAP_NO_SERIALIZE, 0, 0);
+        [[maybe_unused]] const HANDLE no_serialize_heap = create_heap(HEAP_NO_SERIALIZE, 0, 0);
 
         // Куча, выделяющая исключения вместо nullptr: отдельная ветка
         // обработки ошибок в ntdll.
-        const HANDLE exceptions_heap = create_heap(HEAP_GENERATE_EXCEPTIONS, 0, 0);
+        [[maybe_unused]] const HANDLE exceptions_heap = create_heap(HEAP_GENERATE_EXCEPTIONS, 0, 0);
 
         // Куча с LFH: другой механизм выделения внутри того же типа _HEAP.
         // Крупные выделения кладутся сюда же, чтобы в одном хипе были видны
@@ -489,7 +504,7 @@ int run_test() {
             fill_virtual_blocks(lfh_heap);
 
         // Куча с собственным reserve/commit: другой размер сегмента.
-        const HANDLE reserving_heap = create_heap(0, 0x100000, 0x10000);
+        [[maybe_unused]] const HANDLE reserving_heap = create_heap(0, 0x100000, 0x10000);
 
         // Пакет однотипных куч: расширяет PEB.ProcessHeaps за 16 элементов.
         std::vector<HANDLE> extra_heaps;

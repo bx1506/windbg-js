@@ -1,15 +1,19 @@
 # test
 
-C++-проект для Visual Studio Code на MSVC + MSBuild: заполняет контейнеры,
-создаёт набор куч разного вида, после чего сам пишет полный дамп памяти
-процесса. Дампы нужны для проверки скриптов анализа памяти (`js/walk.js`).
+C++-проект для Visual Studio Code на MSVC + MSBuild или w64devkit/MinGW-w64:
+заполняет контейнеры, создаёт набор куч разного вида, после чего сам пишет
+полный дамп памяти процесса. Дампы нужны для проверки скриптов анализа
+памяти (`js/walk.js`).
 
 ## Поведение
 
-1. Перезапускает себя с **пустым блоком окружения** (`CreateProcessW` с блоком
-   из двух NUL, `CREATE_UNICODE_ENVIRONMENT`). Родитель ждёт завершения и
-   возвращает код ребёнка. Переменные окружения хоста (пути профиля, токены
-   CI) в дочерний процесс не попадают.
+1. Перезапускает себя с **минимальным блоком окружения** (`CreateProcessW`
+   с `CREATE_UNICODE_ENVIRONMENT`). По умолчанию блок пустой (две NUL). На XP
+   пустой блок ломает CRT — `msvcrt` возвращает `envp == NULL`, и процесс
+   падает с R6008 ещё до `wmain`, — поэтому там передаётся одна синтетическая
+   переменная `TEST_DUMP=1`. Родитель ждёт завершения и возвращает код
+   ребёнка. Переменные окружения хоста (пути профиля, токены CI) в дочерний
+   процесс не попадают.
 2. Добавляет 16 элементов с сигнатурой `0xFEDCBA00 | i` в `std::list<std::uint32_t>`.
 3. Добавляет 16 элементов в `std::map<std::uint32_t, std::shared_ptr<std::wstring>>`
    (стандартное дерево C++), ключи — те же сигнатуры `0xFEDCBA00 | i`.
@@ -55,7 +59,8 @@ test-<архитектура>-<major>.<minor>.<build>-<PID>.dmp
 ## Совместимость с Windows XP
 
 Код не использует то, чего нет в XP, чтобы его можно было собрать
-подходящим тулчейном (например, v141_xp) и запустить там:
+подходящим тулчейном (v141_xp или w64devkit с флагами из раздела «Сборка»)
+и запустить там:
 
 - нет `std::filesystem` — каталог и путь собираются через
   `GetCurrentDirectoryW` и `join_path`;
@@ -63,22 +68,35 @@ test-<архитектура>-<major>.<minor>.<build>-<PID>.dmp
   для `CreateProcessW` копируется в `std::vector<wchar_t>`;
 - нет `swprintf_s` — шестнадцатеричный вывод убран вместе с остальным
   выводом в консоль;
+- пустой блок окружения на XP не годится: системный `msvcrt` возвращает
+  `envp == NULL`, и CRT завершается с R6008 ещё до `wmain`. Поэтому на XP
+  дочернему процессу передаётся одна безвредная переменная `TEST_DUMP=1`;
 - `HeapSetInformation(HeapCompatibilityInformation)` на XP возвращает
   `ERROR_INVALID_PARAMETER`, это не считается ошибкой: тест просто работает
   без LFH;
+- забор за кучей ставится по возможности: если `VirtualAlloc` не находит
+  свободную страницу (на XP раскладка адресов другая), тест продолжает
+  работу без принудительного второго сегмента;
 - `MiniDumpWithFullMemory` и `MiniDumpWriteDump` в XP есть, но `dbghelp.dll`
   из системы старый — рядом с exe нужен `dbghelp.dll` из отладочных средств
   того времени.
+
+Если при запуске на XP появляется `runtime error R6008` («not enough space
+for arguments»), значит запущен exe, собранный до этой правки: старый код
+передавал дочернему процессу пустой блок окружения. Пересоберите exe.
+Для диагностики можно запустить `test.exe --child`: тест выполнится в
+текущем окружении, без перезапуска (в дамп тогда попадут переменные хоста).
 
 Предупреждение сборки C4996 (`GetVersionEx`) не возникает: версия берётся
 через `RtlGetVersion`.
 
 ## Чувствительные данные
 
-Процесс запускается с пустым окружением, поэтому переменные хоста в дамп не
-попадают. Проверено на дампе: `EnvironmentSize` равен `4` (две NUL),
-`Environment` — пустая строка, поиск по всей памяти не находит ни одной
-переменной.
+Процесс запускается с минимальным окружением, поэтому переменные хоста в
+дамп не попадают. На новых системах блок пустой: `EnvironmentSize` равен `4`
+(две NUL), `Environment` — пустая строка, поиск по всей памяти не находит ни
+одной переменной. На XP в блоке ровно одна синтетическая переменная
+`TEST_DUMP=1` — без неё CRT падает с R6008 (см. «Поведение»).
 
 Что остаётся в дампе:
 
@@ -100,6 +118,7 @@ test/
     main.cpp
   test.vcxproj
   test.vcxproj.filters
+  build-w64devkit.cmd
   .vscode/
     tasks.json
     launch.json
@@ -115,8 +134,11 @@ test/
 - MSBuild 16.11
 - Языковой стандарт: C++17
 - Платформы: x64 и Win32 (x86)
+- Альтернатива без Visual Studio: w64devkit (GCC, mingw-w64) — см. «Сборка»
 
 ## Сборка
+
+### MSVC
 
 Откройте папку `test` в VS Code и нажмите `Ctrl+Shift+B`
 (задача по умолчанию — **build (Debug x64)**).
@@ -150,14 +172,129 @@ test/
   /p:OutDir=.\build_sig\x64\Debug\ /p:IntDir=.\build_sig\obj\x64\Debug\ /m
 ```
 
+### w64devkit (MinGW-w64)
+
+Тест собирается и портативным [w64devkit](https://github.com/skeeto/w64devkit).
+Полных путей в конфигурации нет: компилятор ищется по имени в `Path`, а
+исходник и результат заданы относительно корня проекта.
+
+В примерах devkit распакован в `C:\programs\w64devkit`; при другом
+расположении подставьте свой путь. В `Path` достаточно добавить каталог
+`bin`: в нём лежат `g++` (x64), `i686-w64-mingw32-g++` (x86) и остальные
+утилиты.
+
+Добавить в пользовательский `Path`:
+
+1. `Win+R`, выполнить `rundll32 sysdm.cpl,EditEnvironmentVariables`.
+2. В верхнем списке выбрать `Path` → **Изменить** → **Создать** и вписать
+   `C:\programs\w64devkit\bin`.
+3. Подтвердить во всех окнах и перезапустить VS Code: процесс получает
+   `Path` при старте, поэтому уже открытые окна и терминалы новый путь не
+   увидят.
+
+То же из PowerShell — меняется только пользовательский `Path`, системный не
+затрагивается:
+
+```powershell
+$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+[Environment]::SetEnvironmentVariable(
+    'Path', "$userPath;C:\programs\w64devkit\bin", 'User')
+```
+
+Для текущего окна терминала:
+
+```powershell
+$env:Path = "C:\programs\w64devkit\bin;$env:Path"
+```
+
+Проверка:
+
+```powershell
+g++ --version
+i686-w64-mingw32-g++ --version
+```
+
+В VS Code (`Terminal → Run Build Task`) добавлены задачи:
+
+- `build w64devkit (Debug x64)`
+- `build w64devkit (Release x64)`
+- `build w64devkit (Debug x86)`
+- `build w64devkit (Release x86)`
+
+Они запускают `build-w64devkit.cmd` по относительному пути из корня проекта.
+Скрипт сам создаёт каталог, берёт `src\main.cpp` и кладёт `test.exe` в
+`build\w64devkit\<архитектура>\<конфигурация>`, а компилятор вызывает по
+имени из `Path`.
+
+Из терминала:
+
+```powershell
+.\build-w64devkit.cmd x64 Debug
+.\build-w64devkit.cmd x86 Release
+```
+
+Результат:
+
+- `build\w64devkit\x64\Debug\test.exe`
+- `build\w64devkit\x64\Release\test.exe`
+- `build\w64devkit\x86\Debug\test.exe`
+- `build\w64devkit\x86\Release\test.exe`
+
+Скрипт всегда собирает переносимый бинарь под XP:
+
+- `-static -static-libgcc -static-libstdc++` — libstdc++, libgcc и
+  winpthread попадают внутрь exe. Внешних DLL MinGW рядом не нужно.
+- `-D_WIN32_WINNT`/`-DWINVER`/`-DNTDDI_VERSION` — x86 нацелен на XP
+  (NT 5.1), x64 — на XP x64 Edition (NT 5.2).
+- `-Wl,--major-subsystem-version`/`--minor-subsystem-version` — версия
+  подсистемы в PE-заголовке тоже 5.1 и 5.2, иначе загрузчик XP откажется
+  запускать образ.
+- `-municode` — точка входа для `wmain`.
+
+Проверить, что рантайм действительно статический:
+
+```powershell
+objdump -p .\build\w64devkit\x86\Release\test.exe |
+    Select-String 'DLL Name'
+```
+
+В импорте должны остаться только системные библиотеки:
+
+```text
+    DLL Name: dbghelp.dll
+    DLL Name: KERNEL32.dll
+    DLL Name: msvcrt.dll
+```
+
+`dbghelp.dll` — не рантайм MinGW, а системная библиотека для записи дампа.
+На XP её версия старая, поэтому рядом с exe нужно положить совместимый
+`dbghelp.dll` (см. «Совместимость с Windows XP»).
+
+Другие особенности:
+
+- PDB не создаётся: в `Debug` отладочная информация лежит в exe в формате
+  DWARF.
+- `std::list` и `std::map` используют раскладку libstdc++, а не MSVC,
+  поэтому команды `list`/`tree` из `js/walk.js` на таких дампах не
+  рассчитаны. Разбор куч (`heap`) от компилятора не зависит.
+- x86-сборка требует SSE2 (как и весь x86-комплект w64devkit). Сам
+  x64-комплект w64devkit запускается на Windows 7 и новее — это ограничение
+  инструментов, а не собранного exe.
+
 ## Запуск и отладка
 
-- `F5` → выбор конфигурации **Debug test (x64)** или **Debug test (x86)**.
-- Готовые бинарники:
+- `F5` → выбор конфигурации **Debug test (x64)** или **Debug test (x86)**
+  (используются MSVC-сборки из `launch.json`).
+- Готовые MSVC-бинарники:
   - `build\x64\Debug\test.exe`
   - `build\x64\Release\test.exe`
   - `build\Win32\Debug\test.exe`
   - `build\Win32\Release\test.exe`
+- Готовые w64devkit-бинарники (запуск из терминала):
+  - `build\w64devkit\x64\Debug\test.exe`
+  - `build\w64devkit\x64\Release\test.exe`
+  - `build\w64devkit\x86\Debug\test.exe`
+  - `build\w64devkit\x86\Release\test.exe`
 
 Дамп создаётся в рабочей папке процесса. При запуске из VS Code это корень
 проекта (`${workspaceFolder}`), при запуске из терминала — каталог, где

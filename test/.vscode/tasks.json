@@ -113,6 +113,50 @@
         "/v:minimal"
       ],
       "problemMatcher": ["$msCompile"]
+    },
+    {
+      "label": "build w64devkit (Debug x64)",
+      "type": "shell",
+      "command": ".\\build-w64devkit.cmd",
+      "args": ["x64", "Debug"],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "group": "build",
+      "problemMatcher": ["$gcc"]
+    },
+    {
+      "label": "build w64devkit (Release x64)",
+      "type": "shell",
+      "command": ".\\build-w64devkit.cmd",
+      "args": ["x64", "Release"],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "group": "build",
+      "problemMatcher": ["$gcc"]
+    },
+    {
+      "label": "build w64devkit (Debug x86)",
+      "type": "shell",
+      "command": ".\\build-w64devkit.cmd",
+      "args": ["x86", "Debug"],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "group": "build",
+      "problemMatcher": ["$gcc"]
+    },
+    {
+      "label": "build w64devkit (Release x86)",
+      "type": "shell",
+      "command": ".\\build-w64devkit.cmd",
+      "args": ["x86", "Release"],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "group": "build",
+      "problemMatcher": ["$gcc"]
     }
   ]
 }
