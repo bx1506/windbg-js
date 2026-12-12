@@ -604,11 +604,17 @@ function getHeapOffsets(pointerSize) {
         // LastSegmentIndex — последний заполненный индекс.
         heapSegments: x64 ? 0xa0 : 0x58,
         heapLastSegmentIndex: x64 ? 0xae3 : 0x587,
-        // ReadOnly появился в Windows 10; в старых _HEAP такого поля нет.
-        heapReadOnly: generation < 10 ? -1 : (x64 ? 0x233 : 0x20d),
+        // RtlpAddHeapToProtectedList ставит 0xFFFF в ProcessHeapsListIndex:
+        // _HEAP +0xD0/+0x7C, _SEGMENT_HEAP +0x1C/+0x14 (x64/x86).
+        // Проверено по дизасму 17763 x86 и x64.
+        heapProtectedIndex: x64 ? 0xd0 : 0x7c,
+        segmentProtectedIndex: x64 ? 0x1c : 0x14,
+        // ReadOnly и InternalFlags читаются только если поле есть в
+        // символах: запасные смещения на старых сборках попадают в чужие поля.
+        heapReadOnly: -1,
         // _SEGMENT_HEAP
         segmentSignature: x64 ? 0x10 : 0x08,
-        segmentInternalFlags: x64 ? 0x1e : 0x16,
+        segmentInternalFlags: -1,
         segmentListEntry: x64 ? 0x38 : 0x24
     };
 
@@ -634,6 +640,7 @@ function getHeapOffsets(pointerSize) {
         useField(heapType, "UserContext", "heapListEntry");
         useField(heapType, "Segments", "heapSegments");
         useField(heapType, "LastSegmentIndex", "heapLastSegmentIndex");
+        useField(heapType, "ProcessHeapsListIndex", "heapProtectedIndex");
         useField(heapType, "ReadOnly", "heapReadOnly");
     } catch (error) {
         // символов ntdll нет — остаются значения по умолчанию
@@ -643,6 +650,7 @@ function getHeapOffsets(pointerSize) {
         var segmentType = host.getModuleType("ntdll", "_SEGMENT_HEAP");
         useField(segmentType, "Signature", "segmentSignature");
         useField(segmentType, "InternalFlags", "segmentInternalFlags");
+        useField(segmentType, "ProcessHeapListIndex", "segmentProtectedIndex");
         useField(segmentType, "UserContext", "segmentListEntry");
     } catch (error) {
         // символов ntdll нет — остаются значения по умолчанию
@@ -699,26 +707,54 @@ function classifyHeap(address, offsets) {
     return { kind: "unknown", marker: marker };
 }
 
-// Признак protected-кучи, как в RtlpHeapIsProtected: у классического _HEAP
-// флаг лежит в байте +0x233, у _SEGMENT_HEAP — бит 1 word +0x1E.
+// Признак protected-кучи. Основной — маркер 0xFFFF в ProcessHeapsListIndex,
+// который ставят RtlpAddHeapToProtectedList и проверяет RtlpIsProtectedHeap:
+// классический _HEAP +0x7C, _SEGMENT_HEAP +0x14. Дополнительно, если поля
+// ReadOnly/InternalFlags есть в символах, проверяются и они.
 function isProtectedHeap(address, kind, offsets) {
-    if (kind === "segment_heap") {
-        var flags = host.memory.readMemoryValues(
-            address.add(offsets.segmentInternalFlags), 1, 2)[0];
-        var value = typeof flags === "number" ? flags : flags.getLowPart();
-        return (value >> 1) & 1;
-    }
-
-    // В _HEAP до Windows 10 поля ReadOnly нет: такие кучи не бывают
-    // protected по определению.
-    if (offsets.heapReadOnly < 0) {
+    if (kind !== "heap" && kind !== "segment_heap") {
         return false;
     }
 
-    var value2 = host.memory.readMemoryValues(
-        address.add(offsets.heapReadOnly), 1, 1)[0];
+    try {
+        if (heapGeneration() >= 10) {
+            var marker = kind === "segment_heap"
+                ? offsets.segmentProtectedIndex
+                : offsets.heapProtectedIndex;
 
-    return (typeof value2 === "number" ? value2 : value2.getLowPart()) & 1;
+            if (marker >= 0 &&
+                (readUint32(address.add(marker)) & 0xffff) === 0xffff) {
+                return true;
+            }
+        }
+
+        if (kind === "segment_heap") {
+            if (offsets.segmentInternalFlags < 0) {
+                return false;
+            }
+
+            var flags = host.memory.readMemoryValues(
+                address.add(offsets.segmentInternalFlags), 1, 2)[0];
+            var value = typeof flags === "number"
+                ? flags
+                : flags.getLowPart();
+
+            return (value >> 1) & 1;
+        }
+
+        if (offsets.heapReadOnly < 0) {
+            return false;
+        }
+
+        var value2 = host.memory.readMemoryValues(
+            address.add(offsets.heapReadOnly), 1, 1)[0];
+
+        return (typeof value2 === "number"
+            ? value2
+            : value2.getLowPart()) & 1;
+    } catch (error) {
+        return false;
+    }
 }
 
 // Обход списка с указанного узла.
@@ -1898,14 +1934,14 @@ function printSizeStats(title, hist, out, limit) {
 
     rows.sort(function (a, b) { return b.total - a.total; });
 
-    out.error(title + total + " bytes");
+    out.stat(title + total + " bytes");
 
     var shown = limit === null ? rows.length : Math.min(rows.length, limit);
 
     for (var i = 0; i < shown; i++) {
-        out.error(" size " + padField(5, rows[i].size) +
-                  " count " + rows[i].count +
-                  " total " + rows[i].total);
+        out.stat(" size " + padField(5, rows[i].size) +
+                 " count " + rows[i].count +
+                 " total " + rows[i].total);
     }
 }
 
@@ -3531,6 +3567,10 @@ function reportHeapContents(heap, kind, options, digits, out) {
         heapDetail += " lfhKey " +
             (lfhKey === null ? "unreadable" : lfhKeyText(lfhKey));
 
+        if (isProtectedHeap(heap, kind, getHeapOffsets(getPointerSize()))) {
+            heapDetail += " protected";
+        }
+
         // Тип печатается только для нетипичных куч: для обычной _HEAP слово
         // "heap" в начале строки избыточно.
         if (kind !== "heap") {
@@ -3546,7 +3586,7 @@ function reportHeapContents(heap, kind, options, digits, out) {
         out.context(0, heapLineText);
     }
     if (kind !== "heap") {
-        out.error(heapLine(1, "walk", "",
+        out.info(1, heapLine(1, "walk", "",
             kind === "segment_heap"
                 ? "segment heap: walking is not implemented"
                 : "not a heap: walking is not possible"));
@@ -3654,7 +3694,7 @@ function reportHeapContents(heap, kind, options, digits, out) {
                 walkLfhBuckets(heap, offsets, detail, digits, out);
             }
         } catch (error) {
-            out.error(heapLine(1, "lfhBuckets", "", error.message));
+            out.info(1, heapLine(1, "lfhBuckets", "", error.message));
         }
     }
 
@@ -3674,7 +3714,8 @@ function reportHeapContents(heap, kind, options, digits, out) {
     }
 
     // -stat: гистограмма по размерам, печатается после полного обхода хипа
-    // и не зависит от -v.
+    // и не зависит от -v. Если -stat задан, статистика выводится всегда,
+    // в том числе вместе с -x и -flt.
     if (options && options.statistics) {
         printSizeStats(" total busy: ", total.busyHist, out, statsLimit);
         printSizeStats(" total free: ", total.freeHist, out, statsLimit);
@@ -3743,7 +3784,7 @@ function walkLfhBuckets(heap, offsets, detail, digits, out) {
                 freeCount = readUint32(
                     subsegment.add(offsets.lfhFreeCount)) & 0xffff;
             } catch (error) {
-                out.error(heapLine(2, "lfhBucket",
+                out.info(2, heapLine(2, "lfhBucket",
                     toHexAddress(subsegment, digits), "cannot read"));
                 continue;
             }
@@ -3872,6 +3913,12 @@ function runHeap(attrs, flags) {
                 return;
             }
 
+            host.diagnostics.debugLog(line, "\n");
+        },
+        // Статистика -stat: печатается всегда, когда запрошена, но не через
+        // канал ошибок и не расходует лимит -n.
+        stat: function (line) {
+            out.flush();
             host.diagnostics.debugLog(line, "\n");
         },
         // Исчерпан ли лимит конечных элементов в этом хипе.
@@ -4317,9 +4364,6 @@ function runHeap(attrs, flags) {
                 }
             }
 
-            if (isProtectedHeap(heapAddress, info.kind, offsets)) {
-                notes.push("protected");
-            }
         } catch (error) {
             notes.push("cannot read");
         }
