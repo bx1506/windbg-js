@@ -2560,11 +2560,172 @@ function deriveXpLfhKey(heap, offsets, is64) {
     return null;
 }
 
-// Выводит LFH-ключ процесса из первого целого подсегмента.
+// Windows 10: ключ LFH выводится из самих блоков подсегмента.
 //
-// Только Windows 7 и 8: там адрес первого блока известен заранее (константа
-// или готовое поле UDH), поэтому круг «адрес зависит от ключа» не возникает и
-// формула точная. В Windows 10 первый блок зашифрован и здесь не разбирается.
+// Любой валидный блок даёт один и тот же ключ:
+//   x86: key = (block >> 3) ^ codeword ^ heap ^ (((block - udh) & 0xfffff) << 13)
+//   x64: key = (block >> 4) ^ codeword ^ heap ^ (((block - udh) & 0xfffff) << 12)
+//
+// Смещение первого блока берётся из Index опорного блока, а не из
+// UDH.EncodedOffsets: поэтому испорченный EncodedOffsets или испорченный
+// первый блок не мешают. Похожие кандидаты проверяются на всей сетке,
+// битые блоки просто не попадают в число подтверждений.
+function deriveWin10LfhKeyFromBlock(block, blockSize, heap, offsets,
+                                     is64, granularity) {
+    var udh = block.add(granularity);
+    var sub;
+    var count;
+    var step;
+    var words;
+
+    try {
+        if (readUint32(udh.add(offsets.udhSignature)) !== LFH_SIGNATURE) {
+            return null;
+        }
+
+        sub = readPointerAt(udh.add(offsets.udhSubSegment));
+
+        if (isNullAddress(sub)) {
+            return null;
+        }
+
+        count = readUint32(sub.add(offsets.subBlockCount)) & 0xffff;
+        step = lfhBlockSize(sub, offsets, granularity);
+        words = host.memory.readMemoryValues(
+            block, Math.ceil(blockSize / 4), 4);
+    } catch (error) {
+        return null;
+    }
+
+    if (count === 0 || count > 0x1000 || step < granularity ||
+        !words || words.length < Math.ceil(blockSize / 4)) {
+        return null;
+    }
+
+    var span = step * count;
+    var codeOffset = is64 ? 8 : 0;
+    var tailOffset = is64 ? 12 : 4;
+    var termShift = is64 ? 12 : 13;
+    var heapLow = heap.getLowPart() >>> 0;
+    var best = null;
+
+    function dwordAt(offset) {
+        var index = offset >>> 2;
+
+        if (index < 0 || index >= words.length) {
+            throw new Error("out of entry");
+        }
+
+        return heapValue(words[index]) >>> 0;
+    }
+
+    function blockBase(address) {
+        return is64
+            ? shiftRight4(addressParts(address)).lo
+            : (address.getLowPart() >>> 3) >>> 0;
+    }
+
+    function mix(address, codeword) {
+        var value = xor32(blockBase(address), codeword);
+        return xor32(value, heapLow);
+    }
+
+    // Опорным может быть любой блок сетки: его Index задаёт начало сетки.
+    for (var candidate = granularity; candidate + granularity <= blockSize;
+         candidate += granularity) {
+        var tail;
+        var codeword;
+        var state;
+        var index;
+        var first;
+
+        try {
+            tail = dwordAt(candidate + tailOffset);
+            codeword = dwordAt(candidate + codeOffset);
+        } catch (error) {
+            break;
+        }
+
+        state = (tail >>> 24) & 0xff;
+
+        if ((state & 0x80) === 0) {
+            continue;
+        }
+
+        index = (tail >>> 8) & 0xffff;
+
+        if (index >= count) {
+            continue;
+        }
+
+        first = candidate - granularity - index * step;
+
+        if (first < 0 || first > 0xffff ||
+            first + span > blockSize - granularity) {
+            continue;
+        }
+
+        var address = block.add(candidate);
+        var offset = candidate - granularity;
+        var term = ((offset & 0xfffff) * (1 << termShift)) >>> 0;
+        var key = xor32(mix(address, codeword), term);
+        var good = 0;
+        var read = 0;
+
+        // Проверка кандидата на всей сетке.
+        for (var i = 0; i < count; i++) {
+            var at = granularity + first + i * step;
+            var blockTail;
+            var blockCode;
+            var blockTerm;
+            var folded;
+
+            if (at + step > blockSize) {
+                break;
+            }
+
+            try {
+                blockTail = dwordAt(at + tailOffset);
+                blockCode = dwordAt(at + codeOffset);
+            } catch (error) {
+                break;
+            }
+
+            read++;
+
+            if (((blockTail >>> 24) & 0x80) === 0) {
+                continue;
+            }
+
+            blockTerm = (((at - granularity) & 0xfffff) *
+                         (1 << termShift)) >>> 0;
+            folded = xor32(mix(block.add(at), blockCode), key);
+
+            if (folded === blockTerm) {
+                good++;
+            }
+        }
+
+        if (best === null || good > best.good) {
+            best = { key: key, good: good, read: read };
+        }
+    }
+
+    // Один блок ничего не доказывает: нужен хотя бы один независимый.
+    // Битые блоки не мешают, пока валидных больше половины.
+    if (best === null || best.good < 2 || best.good * 2 <= best.read) {
+        return null;
+    }
+
+    // На Windows 10 старшая половина ключа в LFH не участвует.
+    return { low: best.key, high: 0 };
+}
+
+// Выводит LFH-ключ процесса из подсегментов.
+//
+// Windows 7 и 8: адрес первого блока известен заранее (константа или готовое
+// поле UDH), поэтому круг «адрес зависит от ключа» не возникает и формула
+// точная.
 //
 // В Windows 7 и 8 codeword блока кодирует адрес дескриптора подсегмента:
 //   x64: ((block ^ heap) >> 4) ^ codeword40 ^ key40 == sub >> 4
@@ -2573,13 +2734,12 @@ function deriveXpLfhKey(heap, offsets, is64) {
 // на всех блоках сетки тем же lfhChecksumOk, который для этих версий как раз
 // сравнивает декодированный адрес с дескриптором.
 //
+// Windows 10 выводится отдельно: там первый блок зашифрован, поэтому ключ
+// ищется по Index и проверяется на всей сетке (deriveWin10LfhKeyFromBlock).
+//
 // Возвращает {low, high} или null. Ничего не печатает и кэшем не пользуется:
 // это делает cachedLfhKey.
 function deriveLfhKey(heap, offsets, encoding, is64) {
-    if (heapGeneration() === 10) {
-        return null;
-    }
-
     var granularity = is64 ? 0x10 : 0x08;
     var ranges;
     var segments;
@@ -2653,6 +2813,11 @@ function deriveLfhKey(heap, offsets, encoding, is64) {
 // Пробует вывести ключ из одного internal-блока. Возвращает {low, high} или
 // null, если это не подсегмент LFH либо ключ не подтвердился на сетке.
 function deriveKeyFromBlock(block, blockSize, heap, offsets, is64, granularity) {
+    if (heapGeneration() === 10) {
+        return deriveWin10LfhKeyFromBlock(
+            block, blockSize, heap, offsets, is64, granularity);
+    }
+
     var udh = block.add(granularity);
     var sub;
     var count;
@@ -3351,10 +3516,10 @@ function reportHeapContents(heap, kind, options, digits, out) {
     var encoding = readHeapEncoding(heap, offsets, is64);
     var lfhKey = readLfhKey();
 
-    // Символа ntdll!RtlpLFHKey может не быть. В Windows 7, 8 и XP/2003 ключ
-    // выводится из самих блоков: там адрес первого блока не зависит от ключа.
-    // В Windows 10 так нельзя — смещение первого блока зашифровано.
-    if (lfhKey === null && kind === "heap" && heapGeneration() < 10) {
+    // Символа ntdll!RtlpLFHKey может не быть. Ключ выводится из самих блоков:
+    // в XP/2003 и Windows 7/8 — по известному смещению, в Windows 10 — по
+    // Index блока с проверкой на всей сетке. Успех кэшируется на процесс.
+    if (lfhKey === null && kind === "heap") {
         lfhKey = cachedLfhKey(heap, offsets, encoding, is64);
     }
 
