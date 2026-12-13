@@ -571,6 +571,27 @@ x64: key = (block >> 4) ^ codeword ^ heap ^ (((block - udh) & 0xfffff) << 12)
 для них запасная таблица обязательна и проверена по дизасму.
 Если PEB недоступен, считается, что формат новый (10) — он самый полный.
 
+### Профиль поколения
+
+Различия поколений в поведении собраны в одном месте — `getHeapFormat`
+(в `walk.js`). Он возвращает набор полей для текущего поколения и
+кэшируется по разрядности, как и таблицы смещений:
+
+- `encodeHeaders`, `decodeHeader` — кодирование и раскладка `_HEAP_ENTRY`;
+- `staticSegments`, `rangesInSegment` — сегменты массивом/кольцом, UCR в
+  сегменте/куче;
+- `lfhZone`, `internalLfh`, `locateFirstBlock`, `blockCodeCheck`,
+  `hasBlockIndex`, `busyBitmap`, `wideBitmapWords`, `zeroKeyUnset`,
+  `deriveKey`, `deriveBlockKey` — специфика LFH по версиям;
+- `protectMarker`, `lfhContext`, `classify` — protected-кучи, бакеты,
+  классификация кучи.
+
+Общие функции обхода читают профиль и про поколение не знают: прямое
+`heapGeneration()` остаётся только в `getHeapFormat` и в двух функциях
+смещений (`getHeapOffsets`, `getHeapWalkOffsets`). Новую версию ОС
+добавляют в трёх местах: `heapGeneration()` (маппинг версии в код
+поколения), профиль и таблицы смещений; сам обход при этом не меняется.
+
 ### Разбор содержимого
 
 Классический `_HEAP`:
