@@ -3836,8 +3836,6 @@ function checkVirtualBlock(node, commitSize, ctx) {
 function reportHeapContents(heap, kind, ctx) {
     ctx.heap = heap;
 
-    ctx.heap = heap;
-
     // xorKey и lfhKey печатаются в строке кучи: отдельные строки на каждое
     // значение раздували вывод, а оба поля относятся к куче целиком.
     ctx.encoding = readHeapEncoding(ctx);
@@ -4357,7 +4355,7 @@ function runHeap(attrs, flags) {
         lfhKey: null
     };
 
-    var offsets = getHeapOffsets(pointerSize);
+    var pebOffsets = getHeapOffsets(pointerSize);
     var listLayout = getHeapListLayout(pointerSize);
     var totalProblems = 0;
 
@@ -4379,7 +4377,7 @@ function runHeap(attrs, flags) {
         var heaps = only;
 
         if (heaps === null) {
-            heaps = collectProcessHeaps(offsets, listLayout, null).heaps;
+            heaps = collectProcessHeaps(pebOffsets, listLayout, null).heaps;
 
             if (heaps.length === 0) {
                 return;
@@ -4416,7 +4414,7 @@ function runHeap(attrs, flags) {
         }
 
         out.startHeap();
-        var singleKind = classifyHeap(single, offsets).kind;
+        var singleKind = classifyHeap(single, pebOffsets).kind;
         var result = reportHeapContents(single, singleKind, ctx);
 
         totalProblems += result.problems;
@@ -4443,7 +4441,7 @@ function runHeap(attrs, flags) {
         host.diagnostics.debugLog(message, "\n");
     }
 
-    var collected = collectProcessHeaps(offsets, listLayout, report);
+    var collected = collectProcessHeaps(pebOffsets, listLayout, report);
 
     // Ни списка, ни PEB: куч собрать не удалось, ошибка уже напечатана.
     if (collected.pebFailed && !collected.usedList) {
@@ -4461,7 +4459,7 @@ function runHeap(attrs, flags) {
         var notes = [];
 
         try {
-            var info = classifyHeap(heapAddress, offsets);
+            var info = classifyHeap(heapAddress, pebOffsets);
             kind = info.kind;
 
             if (info.kind === "unknown") {
@@ -4473,7 +4471,7 @@ function runHeap(attrs, flags) {
 
             if (info.kind === "heap") {
                 var signature = readUint32(
-                    heapAddress.add(offsets.heapSignature));
+                    heapAddress.add(pebOffsets.heapSignature));
 
                 if (signature !== HEAP_SIGNATURE) {
                     notes.push("broken signature 0x" +
