@@ -29,6 +29,8 @@
 //        base end size kind type state protect detail readable
 //        (end исключающий; kind — heap/stack/image/... маленькими буквами,
 //        detail — хвост Usage в скобках или "-", readable — yes/no).
+//   mm -stat — общая статистика по памяти из кэша: итог, разбивка по
+//        state/type/kind/protect (commit) и readable.
 //   Другие команды могут брать регион по адресу из кэша через
 //   memoryRegionAt(address); s берёт из кэша читаемые диапазоны.
 //
@@ -133,9 +135,10 @@ var commandTable = {
         run: runS
     },
     mm: {
-        usage: 'mm [address] [-v]',
+        usage: 'mm [address] [-v] [-stat]',
         flags: {
-            '-v': 'verbose'
+            '-v': 'verbose',
+            '-stat': 'statistics'
         },
         attrs: [
             { name: 'address', parse: parseRangeAddress, required: false }
@@ -4984,19 +4987,159 @@ function readReadableRegions() {
     return getMemoryMap(false).readable;
 }
 
+// Размер в человекочитаемом виде для mm -stat: одно число с единицей
+// (B/KB/MB/GB/TB/PB), степени 1024, до двух знаков после запятой.
+function formatHumanSize(bytes) {
+    var units = ["B", "KB", "MB", "GB", "TB", "PB"];
+    var value = bytes;
+    var unit = 0;
+
+    while (value >= 1024 && unit < units.length - 1) {
+        value /= 1024;
+        unit++;
+    }
+
+    if (unit > 0) {
+        value = Math.round(value * 100) / 100;
+    }
+
+    return value.toString() + " " + units[unit];
+}
+
+// Накопитель статистики mm -stat: ключ -> { count, size }.
+function addMemoryStat(stats, key, size) {
+    var entry = stats[key];
+
+    if (!entry) {
+        entry = { count: 0, size: 0 };
+        stats[key] = entry;
+    }
+
+    entry.count++;
+    entry.size += size;
+}
+
+// Строки одной группы статистики: ключи по убыванию суммарного размера,
+// имя выровнено пробелами справа до самой длинной строки группы.
+function memoryStatLines(stats) {
+    var rows = [];
+
+    for (var key in stats) {
+        if (Object.prototype.hasOwnProperty.call(stats, key)) {
+            rows.push({
+                key: key,
+                count: stats[key].count,
+                size: stats[key].size
+            });
+        }
+    }
+
+    rows.sort(function (left, right) {
+        if (right.size !== left.size) {
+            return right.size - left.size;
+        }
+
+        if (right.count !== left.count) {
+            return right.count - left.count;
+        }
+
+        return left.key < right.key ? -1 : (left.key > right.key ? 1 : 0);
+    });
+
+    var width = 0;
+
+    for (var i = 0; i < rows.length; i++) {
+        if (rows[i].key.length > width) {
+            width = rows[i].key.length;
+        }
+    }
+
+    var lines = [];
+
+    for (var j = 0; j < rows.length; j++) {
+        lines.push("  " + rows[j].key +
+                   spaces(width - rows[j].key.length) +
+                   "  regions " + formatCount(rows[j].count) +
+                   "  size " + formatCount(rows[j].size) +
+                   " " + formatHumanSize(rows[j].size));
+    }
+
+    return lines;
+}
+
+// Общая статистика по памяти из кэша карты: итог, разбивка по state,
+// type, kind, protect (только MEM_COMMIT) и readable.
+function printMemoryStats(map) {
+    var stateStats = {};
+    var typeStats = {};
+    var kindStats = {};
+    var protectStats = {};
+    var totalSize = 0;
+    var readableCount = 0;
+    var readableSize = 0;
+
+    for (var i = 0; i < map.regions.length; i++) {
+        var region = map.regions[i];
+
+        totalSize += region.size;
+        addMemoryStat(stateStats, region.state, region.size);
+        addMemoryStat(typeStats, region.type || "-", region.size);
+        addMemoryStat(kindStats, region.kind || "-", region.size);
+
+        if (region.state === "MEM_COMMIT") {
+            addMemoryStat(protectStats, region.protect || "-", region.size);
+        }
+
+        if (region.readable) {
+            readableCount++;
+            readableSize += region.size;
+        }
+    }
+
+    host.diagnostics.debugLog(
+        "memory: regions ", formatCount(map.regions.length),
+        "  size ", formatCount(totalSize),
+        " ", formatHumanSize(totalSize), "\n");
+
+    var groups = [
+        ["state:", stateStats],
+        ["type:", typeStats],
+        ["kind:", kindStats],
+        ["protect (commit):", protectStats]
+    ];
+
+    for (var g = 0; g < groups.length; g++) {
+        host.diagnostics.debugLog(groups[g][0], "\n");
+
+        var lines = memoryStatLines(groups[g][1]);
+
+        for (var l = 0; l < lines.length; l++) {
+            host.diagnostics.debugLog(lines[l], "\n");
+        }
+    }
+
+    host.diagnostics.debugLog(
+        "readable: regions ", formatCount(readableCount),
+        "  size ", formatCount(readableSize),
+        " ", formatHumanSize(readableSize), "\n");
+}
+
 // Команда mm: карта памяти.
 //   mm            — перестроить кэш и напечатать число регионов;
 //   mm <address>  — регион, которому принадлежит адрес (из кэша);
-//   mm -v         — все регионы по одной строке (из кэша).
+//   mm -v         — все регионы по одной строке (из кэша);
+//   mm -stat      — общая статистика по памяти (из кэша).
 function runMemoryMap(attrs, flags) {
     var verbose = !!(flags && flags.verbose);
+    var statistics = !!(flags && flags.statistics);
     var hasAddress = attrs.address !== undefined;
     var map;
 
     try {
-        // Без параметров команда явно перестраивает карту. -v и <address>
-        // работают с кэшем; при его отсутствии карта строится один раз.
-        map = getMemoryMap(!hasAddress && !verbose);
+        // Без параметров команда явно перестраивает карту. -v, -stat и
+        // <address> работают с кэшем; при его отсутствии карта строится
+        // один раз.
+        map = getMemoryMap(!hasAddress && !verbose && !statistics);
     } catch (error) {
         host.diagnostics.debugLog(
             "error: cannot build memory map: ", error.message, "\n");
@@ -5012,6 +5155,10 @@ function runMemoryMap(attrs, flags) {
                     region, map.addressWidth, map.sizeWidth), "\n");
         }
 
+        if (statistics) {
+            printMemoryStats(map);
+        }
+
         return;
     }
 
@@ -5022,6 +5169,15 @@ function runMemoryMap(attrs, flags) {
                     map.regions[i], map.addressWidth, map.sizeWidth), "\n");
         }
 
+        if (statistics) {
+            printMemoryStats(map);
+        }
+
+        return;
+    }
+
+    if (statistics) {
+        printMemoryStats(map);
         return;
     }
 
