@@ -26,19 +26,22 @@
 //        регионов. mm <address> и mm -v используют кэш (если его ещё нет,
 //        карта строится один раз).
 //   mm <address> — одна строка региона, содержащего адрес;
-//   mm -v <address> — то же плюс структурированная информация по виду
-//        памяти от частного к общему: heap (аллокация -> parent -> heap
-//        metadata -> регион), stack (поток + границы из TEB), teb/peb
-//        (поля _TEB/_PEB), image (модуль, RVA, PE-секция), other
-//        (KUSER_SHARED_DATA, API_SET_NAMESPACE, raw bytes), unknown (raw
-//        bytes + эвристика); для heap карта хипов при отсутствии строится
-//        лениво, для не-heap регионов не строится; clr/free — только регион;
+//   mm -v <address> — то же плюс детальная информация по виду памяти после
+//        строки региона: heap (аллокация -> parent -> heap metadata), stack
+//        (поток + границы из TEB), teb/peb (поля _TEB/_PEB), image
+//        (модуль, RVA, PE-секция), other (KUSER_SHARED_DATA,
+//        API_SET_NAMESPACE, raw bytes), unknown (raw bytes + эвристика);
+//        кэш карты хипов при отсутствии строится; <unknown>-регионы,
+//        пересекающиеся с аллокациями, уточняются как heap; clr/free —
+//        только регион;
 //   mm -v — все регионы по одной строке:
 //        base end size kind type state protect detail readable
 //        (end исключающий; kind — heap/stack/image/... маленькими буквами,
 //        detail — хвост Usage в скобках или "-", readable — yes/no).
 //   mm -stat — общая статистика по памяти из кэша: итог, разбивка по
 //        state/type/kind/protect (commit) и readable.
+//   mm -f — принудительно перестроить кэш карты хипов (и уточнить
+//        <unknown>-регионы карты памяти).
 //   Другие команды могут брать регион по адресу из кэша через
 //   memoryRegionAt(address); s берёт из кэша читаемые диапазоны.
 //
@@ -76,8 +79,10 @@
 //
 // Карта аллокаций по всем хипам (heapMapCache) не имеет отдельной команды:
 // она собирается лениво. Полный обход команды heap (без адреса хипа и без
-// -x) заодно обновляет кэш; mm -v <address> для адреса из heap-региона
-// берёт аллокацию из кэша, а если кэша нет — строит его тем же обходом.
+// -x) заодно обновляет кэш; mm -v <address> и s -v при отсутствии кэша
+// строят его; mm -f перестраивает принудительно. Если кэш уже есть, при
+// построении/обновлении карты памяти <unknown>-регионы, пересекающиеся с
+// аллокациями, помечаются как heap.
 //
 // Общие флаги:
 //   -v — подробный вывод: адрес на строку;
@@ -151,10 +156,11 @@ var commandTable = {
         run: runS
     },
     mm: {
-        usage: 'mm [address] [-v] [-stat]',
+        usage: 'mm [address] [-v] [-stat] [-f]',
         flags: {
             '-v': 'verbose',
-            '-stat': 'statistics'
+            '-stat': 'statistics',
+            '-f': 'forceHeap'
         },
         attrs: [
             { name: 'address', parse: parseRangeAddress, required: false }
@@ -4653,6 +4659,7 @@ function runHeap(attrs, flags) {
         allocations: collectedAllocations,
         problems: totalProblems
     };
+    applyHeapMapToMemoryMap();
 
     reportSize(walked, false);
 
@@ -4668,8 +4675,10 @@ function runHeap(attrs, flags) {
 // Отдельной команды нет. Кэш собирается лениво:
 //   - полный обход heap (без адреса хипа и без -x) попутно обновляет его
 //     через ctx.collector;
-//   - mm -v <address> для heap-региона берёт аллокацию из кэша, а если кэша
-//     ещё нет — строит его тем же обходом (getHeapMap(false)).
+//   - mm -v <address> и s -v строят его при отсутствии (getHeapMap(false));
+//   - mm -f перестраивает принудительно (getHeapMap(true));
+//   - если кэш есть, applyHeapMapToRegions помечает <unknown>-регионы
+//     карты памяти, пересекающиеся с аллокациями, как heap.
 // Запись — обычный объект:
 //   { kind: "entry"|"lfh"|"virtual", heap, address, size, used, busy, ... }
 // Для entry дополнительно segment/segmentBase/prev/unused/flags/internal/
@@ -4796,7 +4805,75 @@ function getHeapMap(force) {
 
     var map = buildHeapMap();
     heapMapCache = map;
+    applyHeapMapToMemoryMap();
     return map;
+}
+
+// Пересекается ли регион памяти [base, end) с какой-либо аллокацией из
+// отсортированного heapMapCache.allocations.
+function heapMapOverlapsRegion(heapMap, base, end) {
+    var allocations = heapMap.allocations;
+
+    if (allocations.length === 0) {
+        return false;
+    }
+
+    var low = 0;
+    var high = allocations.length;
+
+    while (low < high) {
+        var mid = (low + high) >> 1;
+
+        if (compareAddress(allocations[mid].address, base) < 0) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+
+    // Первая аллокация, начинающаяся внутри региона.
+    if (low < allocations.length &&
+        compareAddress(allocations[low].address, end) < 0) {
+        return true;
+    }
+
+    // Аллокация, начавшаяся до региона и заходящая в него.
+    if (low > 0) {
+        var previous = allocations[low - 1];
+        var previousEnd = previous.address.add(previous.size);
+
+        if (compareAddress(previousEnd, base) > 0) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// Если кэш аллокаций уже есть, уточняет kind у <unknown>-регионов: они
+// могут быть частью хипов, которые !address не распознал.
+function applyHeapMapToRegions(regions) {
+    if (heapMapCache === null) {
+        return;
+    }
+
+    for (var i = 0; i < regions.length; i++) {
+        var region = regions[i];
+
+        if (String(region.kind || "").toLowerCase() !== "<unknown>") {
+            continue;
+        }
+
+        if (heapMapOverlapsRegion(heapMapCache, region.base, region.end)) {
+            region.kind = "heap";
+        }
+    }
+}
+
+function applyHeapMapToMemoryMap() {
+    if (memoryMapCache !== null) {
+        applyHeapMapToRegions(memoryMapCache.regions);
+    }
 }
 
 // Самый специфичный аллокационный блок, содержащий адрес: при вложенности
@@ -5243,6 +5320,9 @@ function buildMemoryMap() {
             readable.push({ start: regions[r].base, end: regions[r].end });
         }
     }
+
+    // Если кэш хиповых аллокаций уже есть, уточняем kind у <unknown>.
+    applyHeapMapToRegions(regions);
 
     return {
         regions: regions,
@@ -6307,15 +6387,27 @@ function reportMemoryExtra(address, region, map, digits) {
 // Команда mm: карта памяти.
 //   mm            — перестроить кэш и напечатать число регионов;
 //   mm <address>  — регион, которому принадлежит адрес (из кэша);
-//   mm -v <address> — регион + аллокация из карты хипов (если регион heap;
-//        карта хипов при отсутствии строится лениво);
+//   mm -v <address> — регион + детальная информация по виду памяти;
+//        кэш хипов при отсутствии строится, <unknown> уточняется как heap;
 //   mm -v         — все регионы по одной строке (из кэша);
-//   mm -stat      — общая статистика по памяти (из кэша).
+//   mm -stat      — общая статистика по памяти (из кэша);
+//   mm -f         — принудительно перестроить кэш карты хипов.
 function runMemoryMap(attrs, flags) {
     var verbose = !!(flags && flags.verbose);
     var statistics = !!(flags && flags.statistics);
+    var forceHeap = !!(flags && flags.forceHeap);
     var hasAddress = attrs.address !== undefined;
     var map;
+
+    if (forceHeap) {
+        try {
+            getHeapMap(true);
+        } catch (error) {
+            host.diagnostics.debugLog(
+                "error: cannot build heap map: ", error.message, "\n");
+            return;
+        }
+    }
 
     try {
         // Без параметров команда явно перестраивает карту. -v, -stat и
@@ -6329,6 +6421,19 @@ function runMemoryMap(attrs, flags) {
     }
 
     if (hasAddress) {
+        // Режим детальной печати по адресу: кэш карты хипов должен быть
+        // построен (если его нет), чтобы уточнить <unknown>-регионы и
+        // показать сведения об аллокации.
+        if (verbose) {
+            try {
+                getHeapMap(false);
+                applyHeapMapToMemoryMap();
+            } catch (error) {
+                host.diagnostics.debugLog(
+                    "error: cannot build heap map: ", error.message, "\n");
+            }
+        }
+
         var region = findMemoryRegion(map, attrs.address);
 
         if (region !== null) {
@@ -6481,8 +6586,28 @@ function runS(attrs, flags) {
     var kindMapLoaded = false;
     var kindMap = null;
 
-    // kind региона для -v: кэш карты памяти строится лениво, только при
-    // первой находке; ошибка построения карты не ломает поиск (kind "-").
+    // Режим детальной печати s -v: кэш карты хипов должен существовать
+    // (строим, если его нет), а <unknown>-регионы карты памяти уточняются
+    // по нему до первого вывода kind.
+    if (showKind) {
+        kindMapLoaded = true;
+
+        try {
+            getHeapMap(false);
+        } catch (error) {
+            // карта хипов недоступна — kind останется из карты памяти
+        }
+
+        try {
+            kindMap = getMemoryMap(false);
+            applyHeapMapToMemoryMap();
+        } catch (error) {
+            kindMap = null;
+        }
+    }
+
+    // kind региона для -v из карты памяти; ошибка построения не ломает
+    // поиск (kind "-").
     function regionKind(address) {
         if (!kindMapLoaded) {
             kindMapLoaded = true;

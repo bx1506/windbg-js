@@ -965,9 +965,17 @@ Windows 8 он берётся из `FirstAllocationOffset` и на x86 встр�
   после цикла `sortHeapAllocations` и запись в `heapMapCache`. Это работает
   при любых флагах (`-v`, `-flt`, `-stat`, `-n`) — `heap` и без `-v` делает
   полный обход; `heap <addr>` (один хип) и `heap -x` кэш не обновляют.
-- **`mm -v <address>`** для адреса из heap-региона вызывает
-  `heapAllocationAt(address)` → `getHeapMap(false)`: если кэш уже есть,
-  берёт из него, если нет — строит `buildHeapMap()`.
+- **`mm -v <address>`** и **`s -v`** — режимы детальной печати: перед
+  выводом/поиском вызывают `getHeapMap(false)`, т.е. строят кэш, если его
+  нет. `-f` у `mm` вызывает `getHeapMap(true)` и перестраивает кэш
+  принудительно.
+- **Уточнение `<unknown>`**: `heapMapOverlapsRegion(heapMap, base, end)`
+  двоичным поиском по отсортированным `allocations` проверяет пересечение
+  региона с аллокациями; `applyHeapMapToRegions(regions)` меняет
+  `region.kind` с `<unknown>` на `heap`. Вызывается при `buildMemoryMap()`
+  (если `heapMapCache` уже есть) и через `applyHeapMapToMemoryMap()` после
+  заполнения/обновления `heapMapCache` (в `getHeapMap` и в полном обходе
+  `runHeap`), так что уже закэшированная карта памяти тоже обновляется.
 
 `buildHeapMap()` — тот же обход `heap` (`collectProcessHeaps` +
 `classifyHeap` + `reportHeapContents`), но с `ctx.verbose = false` и тихим
@@ -1065,7 +1073,7 @@ unknown/heap выводятся без ошибок, x86-смещения TEB/PE
 ## walk.js: команда mm и кэш карты памяти
 
 ```text
-mm [address] [-v] [-stat]
+mm [address] [-v] [-stat] [-f]
 ```
 
 - Имя `mm` в WinDbg не занято: `.help mm` не находит команд (`m` — это
@@ -1110,9 +1118,15 @@ mm [address] [-v] [-stat]
   `formatMemoryRegion(..., false)`: без выравнивания ширины колонок
   (base/end/size/kind без ведущих пробелов); список `mm -v` выравнивается
   как раньше. С `-v` для одного адреса (`mm -v <address>`) после строки
-  региона печатается детальная информация по виду памяти, начиная со строки
-  аллокации из `heapMapCache`, если регион heap; кэш хипов при отсутствии
-  строится лениво, для не-heap регионов — нет.
+  региона печатается детальная информация по виду памяти; перед этим
+  `getHeapMap(false)` гарантирует наличие кэша хипов (в этом режиме он
+  строится, если отсутствует), а `<unknown>`-регионы карты памяти
+  уточняются через `applyHeapMapToMemoryMap()`.
+- `mm -f` — `getHeapMap(true)`: принудительно перестроить кэш карты хипов
+  до обработки остальных флагов/адреса; ошибка построения печатается и
+  команда завершается. Без других параметров `mm -f` также перестраивает
+  карту памяти (обычное поведение `mm` без аргументов) и печатает
+  `regions: ...`.
 - `mm -v` печатает все регионы по одной строке:
   `base end size kind type state protect detail readable`.
   - `base`/`end` — hex без ведущих нулей, пробелы слева до ширины самой
