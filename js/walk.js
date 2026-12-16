@@ -13,12 +13,12 @@
 //   dx @$scriptContents.cmd("heap -v")
 //   dx @$scriptContents.cmd("heap 01526000")
 //   dx @$scriptContents.cmd("heap -x 01526030")
-//   dx @$scriptContents.cmd("hm")
 //   dx @$scriptContents.cmd("s -w 5a4d -r 00007ff6`ce070000 L?1")
 //   dx @$scriptContents.cmd("s -d fedcba00 -n 5")
 //   dx @$scriptContents.cmd("s -q 1122334455667788 -r 01526000 01526010")
 //   dx @$scriptContents.cmd("mm")
 //   dx @$scriptContents.cmd("mm 0x0000011e26c12000")
+//   dx @$scriptContents.cmd("mm -v 0x0000011e26c12000")
 //   dx @$scriptContents.cmd("mm -v")
 //
 // Команда mm: карта памяти с глобальным кэшем на скрипт.
@@ -26,6 +26,11 @@
 //        регионов. mm <address> и mm -v используют кэш (если его ещё нет,
 //        карта строится один раз).
 //   mm <address> — одна строка региона, содержащего адрес;
+//   mm -v <address> — то же плюс информация из карты хипов от частного к
+//        общему: lfhEntry -> parent -> heap-регион (для обычного блока —
+//        entry -> heap-регион, для виртуального — virtualBlock -> heap).
+//        Карта хипов при отсутствии строится лениво, для не-heap регионов
+//        не строится;
 //   mm -v — все регионы по одной строке:
 //        base end size kind type state protect detail readable
 //        (end исключающий; kind — heap/stack/image/... маленькими буквами,
@@ -68,10 +73,10 @@
 //   -x <address> — напечатать блок, которому принадлежит адрес, и его предков.
 //        С адресом хипа ищет только в нём. Если адрес ничей — ничего не печатает.
 //
-// Команда hm: построить и закэшировать (heapMapCache) карту аллокаций по
-//   всем хипам тем же обходом, что и heap: обычные записи, LFH-блоки,
-//   ранний LFH XP/2003 и виртуальные блоки. Печатает heaps/allocations и
-//   problems (если есть). Кэш доступен другим командам через getHeapMap().
+// Карта аллокаций по всем хипам (heapMapCache) не имеет отдельной команды:
+// она собирается лениво. Полный обход команды heap (без адреса хипа и без
+// -x) заодно обновляет кэш; mm -v <address> для адреса из heap-региона
+// берёт аллокацию из кэша, а если кэша нет — строит его тем же обходом.
 //
 // Общие флаги:
 //   -v — подробный вывод: адрес на строку;
@@ -128,11 +133,6 @@ var commandTable = {
             { name: 'address', parse: parseAddress, required: false }
         ],
         run: runHeap
-    },
-    hm: {
-        usage: 'hm',
-        attrs: [],
-        run: runHeapMap
     },
     s: {
         usage: 's [-w|-d|-q] <value> [-r start end | -r start L?count] [-n count] [-v|-vv] [-c command]',
@@ -4592,6 +4592,13 @@ function runHeap(attrs, flags) {
 
     var walked = 0;
 
+    // Полный обход всех хипов (heap без адреса хипа и без -x) попутно
+    // собирает карту аллокаций для heapMapCache.
+    var collectedAllocations = [];
+    ctx.collector = function (record) {
+        collectedAllocations.push(record);
+    };
+
     for (var index2 = 0; index2 < collected.heaps.length; index2++) {
         var heapAddress = collected.heaps[index2];
         out.startHeap();
@@ -4640,6 +4647,13 @@ function runHeap(attrs, flags) {
         walked++;
     }
 
+    sortHeapAllocations(collectedAllocations);
+    heapMapCache = {
+        heaps: collected.heaps,
+        allocations: collectedAllocations,
+        problems: totalProblems
+    };
+
     reportSize(walked, false);
 
     if (totalProblems > 0) {
@@ -4649,11 +4663,14 @@ function runHeap(attrs, flags) {
 }
 
 // ---------------------------------------------------------------------------
-// Карта аллокаций по всем хипам: глобальный кэш на скрипт, команда hm.
+// Карта аллокаций по всем хипам: глобальный кэш на скрипт.
 //
-// hm обходит все хипы процесса тем же кодом, что и heap (сегменты, записи,
-// LFH-блоки, ранний LFH XP/2003, виртуальные блоки), но вместо печати
-// складывает записи в heapMapCache.allocations. Запись — обычный объект:
+// Отдельной команды нет. Кэш собирается лениво:
+//   - полный обход heap (без адреса хипа и без -x) попутно обновляет его
+//     через ctx.collector;
+//   - mm -v <address> для heap-региона берёт аллокацию из кэша, а если кэша
+//     ещё нет — строит его тем же обходом (getHeapMap(false)).
+// Запись — обычный объект:
 //   { kind: "entry"|"lfh"|"virtual", heap, address, size, used, busy, ... }
 // Для entry дополнительно segment/segmentBase/prev/unused/flags/internal/
 // lfhZone; для lfh — parent/unused/index; для virtual — reserve/commit.
@@ -4663,6 +4680,25 @@ function runHeap(attrs, flags) {
 // ---------------------------------------------------------------------------
 
 var heapMapCache = null;
+
+// Сортирует allocations по адресу (для будущего поиска по адресу).
+function sortHeapAllocations(allocations) {
+    allocations.sort(function (left, right) {
+        var byAddress = compareAddress(left.address, right.address);
+
+        if (byAddress !== 0) {
+            return byAddress;
+        }
+
+        if (left.kind !== right.kind) {
+            return left.kind < right.kind ? -1 : 1;
+        }
+
+        return left.size - right.size;
+    });
+
+    return allocations;
+}
 
 // Пустой out для reportHeapContents: обход идёт без печати, ошибки не
 // выводятся, лимитов и фильтров нет.
@@ -4742,19 +4778,7 @@ function buildHeapMap() {
         totalProblems += result.problems;
     }
 
-    allocations.sort(function (left, right) {
-        var byAddress = compareAddress(left.address, right.address);
-
-        if (byAddress !== 0) {
-            return byAddress;
-        }
-
-        if (left.kind !== right.kind) {
-            return left.kind < right.kind ? -1 : 1;
-        }
-
-        return left.size - right.size;
-    });
+    sortHeapAllocations(allocations);
 
     return {
         heaps: heaps,
@@ -4775,27 +4799,104 @@ function getHeapMap(force) {
     return map;
 }
 
-// Команда hm: построить/обновить и закэшировать карту аллокаций по всем
-// хипам. Печатает только сводку; сами записи остаются в heapMapCache.
-function runHeapMap(attrs, flags) {
-    var map;
+// Является ли kind региона из карты памяти хипом (heap/heap32/heap64/
+// pageheap/pageheap32/pageheap64). Для остальных регионов карту хипов не
+// строим.
+function isHeapRegionKind(kind) {
+    return /^(page)?heap(32|64)?$/i.test(kind || "");
+}
 
-    try {
-        map = getHeapMap(true);
-    } catch (error) {
-        host.diagnostics.debugLog(
-            "error: cannot build heap map: ", error.message, "\n");
-        return;
+// Самый специфичный аллокационный блок, содержащий адрес: при вложенности
+// internal-записи и lfh-слотов выбирается блок меньшего размера (lfhEntry).
+function findHeapAllocation(map, address) {
+    var allocations = map.allocations;
+    var best = null;
+    var bestPriority = -1;
+
+    for (var i = 0; i < allocations.length; i++) {
+        var item = allocations[i];
+
+        if (compareAddress(item.address, address) > 0) {
+            break;
+        }
+
+        if (item.size <= 0 ||
+            compareAddress(address, item.address.add(item.size)) >= 0) {
+            continue;
+        }
+
+        var priority = item.kind === "lfh" ? 2
+            : (item.kind === "virtual" ? 1 : 0);
+
+        if (best === null || item.size < best.size ||
+            (item.size === best.size && priority > bestPriority)) {
+            best = item;
+            bestPriority = priority;
+        }
     }
 
-    host.diagnostics.debugLog(
-        "heaps: ", formatCount(map.heaps.length), "\n");
-    host.diagnostics.debugLog(
-        "allocations: ", formatCount(map.allocations.length), "\n");
+    return best;
+}
 
-    if (map.problems > 0) {
-        host.diagnostics.debugLog("problems: ", map.problems, "\n");
+// Аллокация по адресу из кэша; если кэша нет — строит его лениво.
+function heapAllocationAt(address) {
+    return findHeapAllocation(getHeapMap(false), address);
+}
+
+// Детали записи entry в стиле heap.
+function formatHeapEntryFields(record) {
+    return "prev " + padField(5, record.prev) +
+           " size " + padField(5, record.size) +
+           " flags " + hexField(2, record.flags) +
+           " used " + padField(5, record.used) +
+           " (" + hexField(2, record.unused) + ")" +
+           (record.busy ? " busy" : " free") +
+           (record.lfhZone
+               ? " lfhZone"
+               : (record.internal ? " internal" : ""));
+}
+
+// Строка одной записи аллокации (без уровня heap).
+function formatHeapRecord(record, digits) {
+    if (record.kind === "lfh") {
+        return "lfhEntry " + toHexAddress(record.address, digits) +
+               ": index " + padField(3, record.index) +
+               " size " + padField(5, record.size) +
+               " used " + padField(5, record.used) +
+               " (" + hexField(2, record.unused) + ")" +
+               (record.busy ? " busy" : " free");
     }
+
+    if (record.kind === "virtual") {
+        return "virtualBlock " +
+               toHexAddress(record.address, digits) +
+               ": reserve 0x" + record.reserve.toString(16) +
+               " commit 0x" + record.commit.toString(16);
+    }
+
+    return "entry " + toHexAddress(record.address, digits) +
+           ": " + formatHeapEntryFields(record);
+}
+
+// Цепочка аллокации от частного к общему (без региона памяти):
+// lfhEntry -> parent (для LFH) -> сама запись. Регион/куча печатаются
+// вызывающим последней строкой.
+function formatHeapAllocationLines(record, map, digits) {
+    var lines = [formatHeapRecord(record, digits)];
+
+    if (record.kind === "lfh" && record.parent !== undefined) {
+        var parent = findHeapAllocation(map, record.parent);
+
+        if (parent !== null && parent !== record && parent.kind === "entry") {
+            lines.push("parent " + toHexAddress(parent.address, digits) +
+                       ": " + formatHeapEntryFields(parent));
+        } else {
+            lines.push("parent " + toHexAddress(record.parent, digits) +
+                       ": -");
+        }
+    }
+
+    return lines;
 }
 
 // ---------------------------------------------------------------------------
@@ -5362,6 +5463,8 @@ function printMemoryStats(map) {
 // Команда mm: карта памяти.
 //   mm            — перестроить кэш и напечатать число регионов;
 //   mm <address>  — регион, которому принадлежит адрес (из кэша);
+//   mm -v <address> — регион + аллокация из карты хипов (если регион heap;
+//        карта хипов при отсутствии строится лениво);
 //   mm -v         — все регионы по одной строке (из кэша);
 //   mm -stat      — общая статистика по памяти (из кэша).
 function runMemoryMap(attrs, flags) {
@@ -5385,6 +5488,30 @@ function runMemoryMap(attrs, flags) {
         var region = findMemoryRegion(map, attrs.address);
 
         if (region !== null) {
+            // -v для одного адреса: если регион heap, выводим аллокацию из
+            // карты хипов от частного к общему (lfh -> parent -> heap/регион).
+            // Для не-heap регионов карту хипов не строим.
+            if (verbose && isHeapRegionKind(region.kind)) {
+                try {
+                    var heapMap = getHeapMap(false);
+                    var allocation = findHeapAllocation(
+                        heapMap, attrs.address);
+
+                    if (allocation !== null) {
+                        var heapLines = formatHeapAllocationLines(
+                            allocation, heapMap, getPointerSize() * 2);
+
+                        for (var h = 0; h < heapLines.length; h++) {
+                            host.diagnostics.debugLog(heapLines[h], "\n");
+                        }
+                    }
+                } catch (error) {
+                    host.diagnostics.debugLog(
+                        "error: cannot build heap map: ",
+                        error.message, "\n");
+                }
+            }
+
             host.diagnostics.debugLog(
                 formatMemoryRegion(
                     region, map.addressWidth, map.sizeWidth), "\n");

@@ -5,7 +5,7 @@
 ## Файлы
 
 - Скрипты: `js\`.
-- `walk.js` — обход `std::list` и `std::map`, команды `list`, `tree`, `heap`, `hm`, `s`, `mm`.
+- `walk.js` — обход `std::list` и `std::map`, команды `list`, `tree`, `heap`, `s`, `mm`.
 - Комментарии в коде — на русском.
 - Не коммить без явного указания пользователя.
 
@@ -953,52 +953,71 @@ Windows 8 он берётся из `FirstAllocationOffset` и на x86 встр�
 `9912ab1cc1` на 3790 x64). На 3790 x86 публичные символы ntdll без типов,
 поэтому это же проверило всю запасную таблицу смещений.
 
-## walk.js: команда hm и кэш карты аллокаций
+## walk.js: кэш карты аллокаций хипов
 
-```text
-hm
-```
+Отдельной команды `hm` нет. Глобальный `heapMapCache`
+(`{ heaps, allocations, problems }`) собирается лениво двумя путями:
 
-- `hm` без параметров перестраивает и кэширует глобальный `heapMapCache`
-  (`{ heaps, allocations, problems }`), используя существующий обход
-  `heap`: `collectProcessHeaps` + `classifyHeap` + `reportHeapContents`.
-  Печатает `heaps: 0x.. (N)`, `allocations: 0x.. (N)` и `problems: N`
-  (только если проблем > 0).
-- Обход для `hm` идёт с `ctx.verbose = false` и тихим `out` из
-  `createSilentHeapOut()` (все методы — no-op, `target`/`filter` — null,
-  `limit` — null, `statistics` — false, `hits`/`matches` — true), поэтому
-  ничего не печатается и не строятся гистограммы. Ошибки обхода
-  подавляются, но `reportHeapContents` возвращает их число в `problems`.
-- Записи собираются через необязательный хук `ctx.collector(record)`.
-  Вызовы стоят в обходе вне `ctx.verbose`/фильтров, чтобы карта не зависела
-  от режима печати:
-  - `walkSegmentEntries` — `kind: "entry"`, поля `heap`, `segment`,
-    `segmentBase`, `address`, `prev`, `size`, `used`, `unused`, `flags`,
-    `busy`, `internal`, `lfhZone`;
-  - `walkLfhSubsegment` и `walkXpLfhZone` — `kind: "lfh"`, поля `heap`,
-    `parent` (внутренний блок/зона), `address`, `size`, `used`, `unused`,
-    `busy`, `index`;
-  - `reportHeapContents` (виртуальные блоки) — `kind: "virtual"`, поля
-    `heap`, `address`, `size`/`used` (commit в байтах, Number), `busy`,
-    `reserve`, `commit` (Int64).
-- Адреса в записях (`heap`, `address`, `segment`, `segmentBase`, `parent`,
-  `reserve`, `commit`) — `Int64`; размеры/счётчики (`size`, `used`,
-  `unused`, `prev`, `flags`, `index`) — `Number`/Boolean.
-  `allocations` после обхода сортируются по `address`, затем по `kind` и
-  `size`.
-- `hm` включает и свободные блоки (`busy: false`), и `internal`-обёртки
-  LFH, и сами `lfh`-слоты; для поиска по адресу позже нужно учитывать
-  вложенность (internal entry содержит lfhEntry).
-- `getHeapMap(force)` — доступ к кэшу для других команд (`force === true`
-  перестраивает; при ошибке старый кэш не затирается). Нехепы
-  (`segment_heap`, unknown) пропускаются; в `heaps` хранится исходный
-  список куч процесса из `collectProcessHeaps`.
-- Хук `ctx.collector` необязателен: `heap` его не задаёт и работает как
-  раньше. Символ `lfhKeySymbolAddress` в `buildHeapMap` сбрасывается, как в
-  `runHeap`, чтобы ключ LFH мог разрешиться заново.
-- Проверено на v2-дампе: `hm` дал 5 куч и 1168 аллокаций = 339 `entry` +
-  828 `lfh` + 1 `virtual`; суммы `stats:` из `heap -v` совпали
-  (entries 339, lfh 828, virtualBlock 1).
+- **Полный обход `heap`** (без адреса хипа и без `-x`, т.е. обычная ветка
+  `runHeap` после ранних return-ов для `attrs.address` и `target`) попутно
+  собирает карту: перед циклом по хипам задаётся
+  `ctx.collector = function (record) { collectedAllocations.push(record); }`,
+  после цикла `sortHeapAllocations` и запись в `heapMapCache`. Это работает
+  при любых флагах (`-v`, `-flt`, `-stat`, `-n`) — `heap` и без `-v` делает
+  полный обход; `heap <addr>` (один хип) и `heap -x` кэш не обновляют.
+- **`mm -v <address>`** для адреса из heap-региона вызывает
+  `heapAllocationAt(address)` → `getHeapMap(false)`: если кэш уже есть,
+  берёт из него, если нет — строит `buildHeapMap()`.
+
+`buildHeapMap()` — тот же обход `heap` (`collectProcessHeaps` +
+`classifyHeap` + `reportHeapContents`), но с `ctx.verbose = false` и тихим
+`out` из `createSilentHeapOut()` (все методы — no-op, `target`/`filter` —
+null, `limit` — null, `statistics` — false, `hits`/`matches` — true).
+Нехепы (`segment_heap`, unknown) пропускаются; `heaps` — исходный список из
+`collectProcessHeaps`. Печати и гистограмм нет, ошибки подавляются, но
+`reportHeapContents` возвращает их число в `problems`.
+
+Записи собираются необязательным хуком `ctx.collector(record)`; вызовы
+стоят в обходе вне `ctx.verbose`/фильтров, чтобы карта не зависела от
+режима печати:
+
+- `walkSegmentEntries` — `kind: "entry"`: `heap`, `segment`, `segmentBase`,
+  `address`, `prev`, `size`, `used`, `unused`, `flags`, `busy`, `internal`,
+  `lfhZone`;
+- `walkLfhSubsegment` и `walkXpLfhZone` — `kind: "lfh"`: `heap`, `parent`
+  (внутренний блок/зона), `address`, `size`, `used`, `unused`, `busy`,
+  `index`;
+- `reportHeapContents` (виртуальные блоки) — `kind: "virtual"`: `heap`,
+  `address`, `size`/`used` (commit в байтах, Number), `busy`, `reserve`,
+  `commit` (Int64).
+
+Адреса в записях (`heap`, `address`, `segment`, `segmentBase`, `parent`,
+`reserve`, `commit`) — `Int64`; размеры/счётчики (`size`, `used`, `unused`,
+`prev`, `flags`, `index`) — `Number`/Boolean. `allocations` сортируются
+`sortHeapAllocations`: по `address`, затем `kind`, затем `size`. В кэше
+есть и свободные блоки (`busy: false`), и `internal`-обёртки LFH, и сами
+`lfh`-слоты; `findHeapAllocation` при вложенности выбирает самый
+специфичный блок (меньший размер, при равенстве приоритет `lfh` >
+`virtual` > `entry`), `heapAllocationAt` строит кэш лениво при отсутствии.
+
+`mm -v <address>` выводит информацию от частного к общему: сначала строки
+аллокации из карты хипов, затем строку региона (heap) последней.
+`formatHeapRecord(record, digits)` форматирует одну запись без уровня heap
+(`lfhEntry ...` / `entry ...` / `virtualBlock ...`),
+`formatHeapAllocationLines(record, map, digits)` добавляет для `lfh`
+строку `parent <addr>: ...` (родительская запись `entry` ищется в кэше по
+`record.parent`; если не найдена — `parent <addr>: -`). Поля `entry`/`parent`
+идут в стиле heap: `prev`, `size`, `flags`, `used (...)`, `busy/free`,
+`internal`/`lfhZone`. Проверка принадлежности хипу —
+`isHeapRegionKind(region.kind)` по kind региона из карты памяти (`heap`,
+`heap32`, `heap64`, `pageheap`, `pageheap32`, `pageheap64`); для не-heap
+регионов `getHeapMap` не вызывается и карта хипов не строится. Символ
+`lfhKeySymbolAddress` в `buildHeapMap` сбрасывается, как в `runHeap`.
+
+Проверено на v2-дампе: полный `heap` заполняет кэш 5 куч и 1168 аллокаций
+(339 `entry` + 828 `lfh` + 1 `virtual`, совпадает с `stats:` из `heap -v`);
+`mm -v <не-heap>` не создаёт кэш; `mm -v <heap>` без предварительного
+`heap` строит кэш лениво и печатает строку аллокации.
 
 ## walk.js: команда mm и кэш карты памяти
 
@@ -1044,6 +1063,9 @@ mm [address] [-v] [-stat]
 - `mm <address>` печатает одну строку региона; адрес разбирается как
   hex/0n, с обратными кавычками, а также как символ/выражение (`?`). Если
   адрес не входит ни в один регион, ничего не печатается (как `heap -x`).
+  С `-v` для одного адреса (`mm -v <address>`) после строки региона
+  печатается строка аллокации из `heapMapCache`, если регион heap; кэш
+  хипов при отсутствии строится лениво, для не-heap регионов — нет.
 - `mm -v` печатает все регионы по одной строке:
   `base end size kind type state protect detail readable`.
   - `base`/`end` — hex без ведущих нулей, пробелы слева до ширины самой
