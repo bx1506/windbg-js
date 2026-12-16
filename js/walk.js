@@ -3544,6 +3544,7 @@ function walkLfhSubsegment(block, blockSize, ctx) {
     }
 
     var entry = block.add(headerOffset);
+    var gridStart = entry;
     var index = 0;
     var failed = false;
 
@@ -3646,21 +3647,6 @@ function walkLfhSubsegment(block, blockSize, ctx) {
         result.blocks++;
         var recordUsed = busy ? step - unused : step;
 
-        // Сбор карты аллокаций (heapMapCache): запись LFH-блока.
-        if (ctx.collector) {
-            ctx.collector({
-                kind: "lfh",
-                heap: ctx.heap,
-                parent: block,
-                address: entry,
-                size: step,
-                used: recordUsed,
-                unused: unused,
-                busy: busy,
-                index: index
-            });
-        }
-
         if (ctx.verbose) {
             var lfhUsed = recordUsed;
 
@@ -3682,6 +3668,22 @@ function walkLfhSubsegment(block, blockSize, ctx) {
 
         entry = entry.add(step);
         index++;
+    }
+
+    // Сбор карты аллокаций: вместо записи на каждый LFH-слот храним одну
+    // запись-сетку (lfhGrid); состояние слота дочитывается при обращении.
+    if (ctx.collectorGrid && index > 0) {
+        ctx.collectorGrid({
+            kind: "lfhGrid",
+            style: "lfh",
+            heap: ctx.heap,
+            parent: block,
+            address: gridStart,
+            step: step,
+            count: index,
+            size: step * index,
+            is64: ctx.is64
+        });
     }
 
     // За последним блоком сетки могут остаться байты — обычный паддинг
@@ -3756,6 +3758,7 @@ function walkXpLfhZone(entry, blockSize, zone, ctx) {
     }
 
     var subParts = addressParts(zone.sub);
+    var gridStart = entry.add(headerOffset);
     var index = 0;
     var failed = false;
 
@@ -3854,21 +3857,6 @@ function walkXpLfhZone(entry, blockSize, zone, ctx) {
 
         result.blocks++;
 
-        // Сбор карты аллокаций (heapMapCache): блок раннего LFH (XP/2003).
-        if (ctx.collector) {
-            ctx.collector({
-                kind: "lfh",
-                heap: ctx.heap,
-                parent: entry,
-                address: header,
-                size: zone.step,
-                used: usedSize,
-                unused: unused,
-                busy: busy,
-                index: index
-            });
-        }
-
         if (ctx.verbose && !ctx.out.exhausted() && ctx.out.matches(usedSize) &&
             ctx.out.hits(header, zone.step)) {
             ctx.out.final(4, heapLine(4, "lfhEntry",
@@ -3884,6 +3872,20 @@ function walkXpLfhZone(entry, blockSize, zone, ctx) {
         }
 
         index++;
+    }
+
+    if (ctx.collectorGrid && index > 0) {
+        ctx.collectorGrid({
+            kind: "lfhGrid",
+            style: "xp",
+            heap: ctx.heap,
+            parent: entry,
+            address: gridStart,
+            step: zone.step,
+            count: index,
+            size: zone.step * index,
+            is64: ctx.is64
+        });
     }
 
     if (!failed && index === zone.count && ctx.out.filter === null) {
@@ -4606,12 +4608,20 @@ function runHeap(attrs, flags) {
 
     var walked = 0;
 
-    // Полный обход всех хипов (heap без адреса хипа и без -x) попутно
-    // собирает карту аллокаций для heapMapCache.
-    var collectedAllocations = [];
-    ctx.collector = function (record) {
-        collectedAllocations.push(record);
-    };
+    // Полный обход собирает карту аллокаций только если кэша ещё нет;
+    // при существующем кэше обход идёт без collector-хуков (обновление —
+    // через mm -f).
+    var collectHeapMap = heapMapCache === null;
+    var collectedAllocations = collectHeapMap ? [] : null;
+
+    if (collectHeapMap) {
+        ctx.collector = function (record) {
+            collectedAllocations.push(record);
+        };
+        ctx.collectorGrid = function (record) {
+            collectedAllocations.push(record);
+        };
+    }
 
     for (var index2 = 0; index2 < collected.heaps.length; index2++) {
         var heapAddress = collected.heaps[index2];
@@ -4661,13 +4671,15 @@ function runHeap(attrs, flags) {
         walked++;
     }
 
-    sortHeapAllocations(collectedAllocations);
-    heapMapCache = {
-        heaps: collected.heaps,
-        allocations: collectedAllocations,
-        problems: totalProblems
-    };
-    applyHeapMapToMemoryMap();
+    if (collectHeapMap) {
+        heapMapCache = {
+            heaps: collected.heaps,
+            allocations: collectedAllocations,
+            problems: totalProblems,
+            sorted: false
+        };
+        applyHeapMapToMemoryMap();
+    }
 
     reportSize(walked, false);
 
@@ -4681,30 +4693,47 @@ function runHeap(attrs, flags) {
 // Карта аллокаций по всем хипам: глобальный кэш на скрипт.
 //
 // Отдельной команды нет. Кэш собирается лениво:
-//   - полный обход heap (без адреса хипа и без -x) попутно обновляет его
-//     через ctx.collector;
+//   - полный обход heap (без адреса хипа и без -x) собирает его, только
+//     если кэша ещё нет; при существующем кэше обход идёт без сохранения;
 //   - mm -v <address> и s -v строят его при отсутствии (getHeapMap(false));
 //   - mm -f перестраивает принудительно (getHeapMap(true));
 //   - если кэш есть, applyHeapMapToRegions помечает unknown-регионы
 //     карты памяти, пересекающиеся с аллокациями, как heap.
-// Запись — обычный объект:
-//   { kind: "entry"|"lfh"|"virtual", heap, address, size, used, busy, ... }
-// Для entry дополнительно segment/segmentBase/prev/unused/flags/internal/
-// lfhZone; для lfh — parent/unused/index; для virtual — reserve/commit.
-// Адреса (heap/address/segment/parent/reserve/commit) — Int64, размеры —
-// Number (size, used, unused, prev, flags). allocations отсортированы по
-// address. Другие команды могут брать кэш через getHeapMap(force).
+//
+// В allocations лежат записи видов:
+//   - "entry": обычный блок (heap, segment, segmentBase, address, prev,
+//     size, used, unused, flags, busy, internal, lfhZone);
+//   - "lfhGrid": дескриптор сетки LFH-слотов подсегмента/зоны (heap,
+//     parent, address, step, count, size, style "lfh"|"xp", is64) — вместо
+//     записи на каждый LFH-слот; конкретный слот материализуется
+//     materializeLfhSlot() при обращении по адресу;
+//   - "virtual": виртуальный блок (heap, address, size/used, busy, reserve,
+//     commit).
+// Для entry sortKey — Number-ключ адреса; адреса — Int64. Сортировка
+// ленивая (map.sorted), выполняется ensureHeapMapSorted() при первом
+// поиске/применении. Другие команды могут брать кэш через
+// getHeapMap(force).
 // ---------------------------------------------------------------------------
 
 var heapMapCache = null;
 
-// Сортирует allocations по адресу (для будущего поиска по адресу).
-function sortHeapAllocations(allocations) {
-    allocations.sort(function (left, right) {
-        var byAddress = compareAddress(left.address, right.address);
+function addressToNumber(value) {
+    return value.getHighPart() * 0x100000000 +
+           (value.getLowPart() >>> 0);
+}
 
-        if (byAddress !== 0) {
-            return byAddress;
+// Сортировка по заранее посчитанному числовому ключу адреса (для
+// пользовательских адресов < 2^53 ключ точен).
+function sortHeapAllocations(allocations) {
+    for (var i = 0; i < allocations.length; i++) {
+        if (allocations[i].sortKey === undefined) {
+            allocations[i].sortKey = addressToNumber(allocations[i].address);
+        }
+    }
+
+    allocations.sort(function (left, right) {
+        if (left.sortKey !== right.sortKey) {
+            return left.sortKey - right.sortKey;
         }
 
         if (left.kind !== right.kind) {
@@ -4715,6 +4744,16 @@ function sortHeapAllocations(allocations) {
     });
 
     return allocations;
+}
+
+// Ленивая сортировка: выполняется один раз перед первым поиском по кэшу.
+function ensureHeapMapSorted(map) {
+    if (map && !map.sorted) {
+        sortHeapAllocations(map.allocations);
+        map.sorted = true;
+    }
+
+    return map;
 }
 
 // Пустой out для reportHeapContents: обход идёт без печати, ошибки не
@@ -4767,6 +4806,9 @@ function buildHeapMap() {
         lfhKey: null,
         collector: function (record) {
             allocations.push(record);
+        },
+        collectorGrid: function (record) {
+            allocations.push(record);
         }
     };
     var pebOffsets = getHeapOffsets(pointerSize);
@@ -4795,12 +4837,11 @@ function buildHeapMap() {
         totalProblems += result.problems;
     }
 
-    sortHeapAllocations(allocations);
-
     return {
         heaps: heaps,
         allocations: allocations,
-        problems: totalProblems
+        problems: totalProblems,
+        sorted: false
     };
 }
 
@@ -4820,6 +4861,7 @@ function getHeapMap(force) {
 // Пересекается ли регион памяти [base, end) с какой-либо аллокацией из
 // отсортированного heapMapCache.allocations.
 function heapMapOverlapsRegion(heapMap, base, end) {
+    ensureHeapMapSorted(heapMap);
     var allocations = heapMap.allocations;
 
     if (allocations.length === 0) {
@@ -4865,6 +4907,8 @@ function applyHeapMapToRegions(regions) {
         return;
     }
 
+    ensureHeapMapSorted(heapMapCache);
+
     for (var i = 0; i < regions.length; i++) {
         var region = regions[i];
 
@@ -4878,17 +4922,145 @@ function applyHeapMapToRegions(regions) {
     }
 }
 
+// Применяем к закэшированной карте памяти только к ещё не
+// классифицированным unknown-регионам, не сканируя все регионы каждый раз.
 function applyHeapMapToMemoryMap() {
-    if (memoryMapCache !== null) {
-        applyHeapMapToRegions(memoryMapCache.regions);
+    if (memoryMapCache === null || heapMapCache === null) {
+        return;
     }
+
+    var unknown = memoryMapCache.unknownRegions;
+
+    if (unknown === undefined) {
+        unknown = [];
+
+        for (var i = 0; i < memoryMapCache.regions.length; i++) {
+            if (normalizeMemoryKind(memoryMapCache.regions[i].kind) ===
+                "unknown") {
+                unknown.push(memoryMapCache.regions[i]);
+            }
+        }
+
+        memoryMapCache.unknownRegions = unknown;
+    }
+
+    if (unknown.length === 0) {
+        return;
+    }
+
+    ensureHeapMapSorted(heapMapCache);
+
+    var remaining = [];
+
+    for (var j = 0; j < unknown.length; j++) {
+        var region = unknown[j];
+
+        if (heapMapOverlapsRegion(heapMapCache, region.base, region.end)) {
+            region.kind = "heap";
+        } else {
+            remaining.push(region);
+        }
+    }
+
+    memoryMapCache.unknownRegions = remaining;
 }
 
-// Самый специфичный аллокационный блок, содержащий адрес: при вложенности
-// internal-записи и lfh-слотов выбирается блок меньшего размера (lfhEntry).
+// Материализует конкретный слот LFH-сетки (lfhGrid) в обычную запись lfh:
+// состояние слота дочитывается из памяти только при обращении по адресу.
+function materializeLfhSlot(grid, index) {
+    var address = grid.address.add(index * grid.step);
+    var used;
+    var unused;
+    var busy;
+
+    if (grid.style === "xp") {
+        var words = null;
+
+        try {
+            words = host.memory.readMemoryValues(
+                address, grid.is64 ? 4 : 2, 4);
+        } catch (error) {
+            return null;
+        }
+
+        if (!words || words.length < (grid.is64 ? 4 : 2)) {
+            return null;
+        }
+
+        var tail = heapValue(grid.is64 ? words[3] : words[1]);
+        var flags = (tail >>> 8) & 0xff;
+        var unusedField = (tail >>> 16) & 0xff;
+        busy = (flags & 1) !== 0;
+        unused = 0;
+
+        if (busy) {
+            unused = unusedField;
+
+            if (unused >= 0xff) {
+                try {
+                    var raw = host.memory.readMemoryValues(
+                        address.add(grid.step - (grid.is64 ? 8 : 4)),
+                        1, grid.is64 ? 8 : 4);
+
+                    if (raw && raw.length) {
+                        unused = heapValue(toInt64(raw[0])) & 0xff;
+                    }
+                } catch (error) {
+                    // оставляем маркер
+                }
+            }
+
+            used = grid.step - unused;
+            if (used < 0) used = 0;
+        } else {
+            used = grid.step;
+        }
+    } else {
+        var state = null;
+
+        try {
+            var values = host.memory.readMemoryValues(
+                address.add(grid.is64 ? 15 : 7), 1, 1);
+
+            if (values && values.length) {
+                state = heapValue(values[0]) & 0xff;
+            }
+        } catch (error) {
+            return null;
+        }
+
+        if (state === null) {
+            return null;
+        }
+
+        unused = state & 0x3f;
+        busy = unused !== 0;
+        used = busy ? grid.step - unused : grid.step;
+    }
+
+    return {
+        kind: "lfh",
+        heap: grid.heap,
+        parent: grid.parent,
+        address: address,
+        size: grid.step,
+        used: used,
+        unused: unused,
+        busy: busy,
+        index: index
+    };
+}
+
+// Самый специфичный аллокационный блок, содержащий адрес: для lfhGrid
+// материализуется слот, при вложенности internal-записи и lfh-слота
+// выбирается блок меньшего размера.
 function findHeapAllocation(map, address) {
+    ensureHeapMapSorted(map);
     var allocations = map.allocations;
-    var best = null;
+    var bestRecord = null;
+    var bestGrid = null;
+    var bestGridIndex = 0;
+    var bestSize = Infinity;
     var bestPriority = -1;
 
     for (var i = 0; i < allocations.length; i++) {
@@ -4903,17 +5075,39 @@ function findHeapAllocation(map, address) {
             continue;
         }
 
-        var priority = item.kind === "lfh" ? 2
-            : (item.kind === "virtual" ? 1 : 0);
+        var candidateSize;
+        var priority;
+        var grid = null;
+        var gridIndex = 0;
 
-        if (best === null || item.size < best.size ||
-            (item.size === best.size && priority > bestPriority)) {
-            best = item;
+        if (item.kind === "lfhGrid") {
+            var diff = addressDelta(address, item.address);
+            if (diff < 0) continue;
+            gridIndex = Math.floor(diff / item.step);
+            if (gridIndex < 0 || gridIndex >= item.count) continue;
+            candidateSize = item.step;
+            priority = 2;
+            grid = item;
+        } else {
+            candidateSize = item.size;
+            priority = item.kind === "virtual" ? 1 : 0;
+        }
+
+        if (candidateSize < bestSize ||
+            (candidateSize === bestSize && priority > bestPriority)) {
+            bestSize = candidateSize;
             bestPriority = priority;
+            bestGrid = grid;
+            bestGridIndex = gridIndex;
+            bestRecord = grid === null ? item : null;
         }
     }
 
-    return best;
+    if (bestGrid !== null) {
+        return materializeLfhSlot(bestGrid, bestGridIndex);
+    }
+
+    return bestRecord;
 }
 
 // Аллокация по адресу из кэша; если кэша нет — строит его лениво.

@@ -208,29 +208,34 @@ heap 00000237a3470000: xorKey f6985df016f lfhKey b4a0c9fd4f67ede5
 ### Кэш карты аллокаций хипов
 
 Отдельной команды для карты аллокаций нет. Глобальный кэш `heapMapCache`
-(`{ heaps, allocations, problems }`) собирается лениво:
+(`{ heaps, allocations, problems, sorted }`) собирается лениво:
 
-- полный обход `heap` (без адреса хипа и без `-x`) попутно обновляет кэш
-  через `ctx.collector` — те же данные, что печатает `heap -v`;
+- полный обход `heap` (без адреса хипа и без `-x`) собирает кэш, только
+  если его ещё нет; при существующем кэше обход идёт без сохранения
+  аллокаций (обновление — через `mm -f`);
 - `mm -v <address>`, `s -v` и `s -flt ...` в режиме детальной печати/фильтрации
   строят кэш, если его ещё нет (тихий `buildHeapMap`);
 - `mm -f` перестраивает кэш принудительно.
 
 Если кэш уже есть при построении/обновлении карты памяти, `unknown`-регионы,
 пересекающиеся с аллокациями из `heapMapCache`, помечаются как `heap`. Это
-учитывается в `mm`, `mm -v`, `mm -stat` и `s -v`.
+учитывается в `mm`, `mm -v`, `mm -stat` и `s -v`. Сортировка `allocations`
+ленивая: `sorted: false` после сбора, `ensureHeapMapSorted()` вызывается при
+первом поиске/применении.
 
-Записи хранятся в `heapMapCache.allocations` (отсортированы по адресу) и
-доступны через `getHeapMap(force)` / `heapAllocationAt(address)`. Поля
-записи:
+В `heapMapCache.allocations` хранятся записи:
 
-- `kind` — `entry` / `lfh` / `virtual`;
-- `heap` — адрес кучи; `address` — адрес блока/слота; `size` — полный
-  размер блока, `used` — полезный размер, `busy` — занят ли блок;
-- для `entry`: `segment`, `segmentBase`, `prev`, `unused`, `flags`,
-  `internal`, `lfhZone`;
-- для `lfh`: `parent` (внутренний блок/зона), `unused`, `index`;
-- для `virtual`: `reserve`, `commit`.
+- `entry` — обычный блок кучи: `heap`, `segment`, `segmentBase`, `address`,
+  `prev`, `size`, `used`, `unused`, `flags`, `busy`, `internal`, `lfhZone`;
+- `lfhGrid` — дескриптор сетки LFH-слотов подсегмента/зоны: `heap`,
+  `parent`, `address`, `step`, `count`, `size`, `style` (`lfh`/`xp`),
+  `is64`; конкретный слот материализуется в обычную запись `lfh` функцией
+  `materializeLfhSlot()` при обращении по адресу;
+- `virtual` — виртуальный блок: `heap`, `address`, `size`/`used`, `busy`,
+  `reserve`, `commit`.
+
+Доступ: `getHeapMap(force)`, `heapAllocationAt(address)` (возвращает
+материализованную запись `entry`/`lfh`/`virtual` или `null`).
 
 ### Команда `s`
 

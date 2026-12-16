@@ -956,26 +956,29 @@ Windows 8 он берётся из `FirstAllocationOffset` и на x86 встр�
 ## walk.js: кэш карты аллокаций хипов
 
 Отдельной команды `hm` нет. Глобальный `heapMapCache`
-(`{ heaps, allocations, problems }`) собирается лениво двумя путями:
+(`{ heaps, allocations, problems, sorted }`) собирается лениво:
 
 - **Полный обход `heap`** (без адреса хипа и без `-x`, т.е. обычная ветка
-  `runHeap` после ранних return-ов для `attrs.address` и `target`) попутно
-  собирает карту: перед циклом по хипам задаётся
-  `ctx.collector = function (record) { collectedAllocations.push(record); }`,
-  после цикла `sortHeapAllocations` и запись в `heapMapCache`. Это работает
-  при любых флагах (`-v`, `-flt`, `-stat`, `-n`) — `heap` и без `-v` делает
-  полный обход; `heap <addr>` (один хип) и `heap -x` кэш не обновляют.
-- **`mm -v <address>`** и **`s -v`** — режимы детальной печати: перед
-  выводом/поиском вызывают `getHeapMap(false)`, т.е. строят кэш, если его
-  нет. `-f` у `mm` вызывает `getHeapMap(true)` и перестраивает кэш
+  `runHeap` после ранних return-ов для `attrs.address` и `target`) собирает
+  карту, только если `heapMapCache === null`: тогда задаются `ctx.collector`
+  и `ctx.collectorGrid`, после цикла кэш пишется с `sorted: false` и
+  вызывается `applyHeapMapToMemoryMap()`. Если кэш уже есть, хуки не
+  задаются и обход идёт без сохранения (обновление — `mm -f`). Работает при
+  любых флагах (`-v`, `-flt`, `-stat`, `-n`); `heap <addr>` и `heap -x` кэш
+  не собирают.
+- **`mm -v <address>`**, **`s -v`** и **`s -flt`** — режимы, требующие
+  достоверных типов: вызывают `getHeapMap(false)` (строят кэш при
+  отсутствии). `-f` у `mm` вызывает `getHeapMap(true)` и перестраивает кэш
   принудительно.
 - **Уточнение `unknown`**: `heapMapOverlapsRegion(heapMap, base, end)`
   двоичным поиском по отсортированным `allocations` проверяет пересечение
   региона с аллокациями; `applyHeapMapToRegions(regions)` меняет
   `region.kind` с `unknown` на `heap`. Вызывается при `buildMemoryMap()`
   (если `heapMapCache` уже есть) и через `applyHeapMapToMemoryMap()` после
-  заполнения/обновления `heapMapCache` (в `getHeapMap` и в полном обходе
+  заполнения/обновления `heapMapCache` (в `getHeapMap` и полном обходе
   `runHeap`), так что уже закэшированная карта памяти тоже обновляется.
+  `applyHeapMapToMemoryMap` хранит список ещё не классифицированных
+  `memoryMapCache.unknownRegions` и не сканирует все регионы заново.
 
 `buildHeapMap()` — тот же обход `heap` (`collectProcessHeaps` +
 `classifyHeap` + `reportHeapContents`), но с `ctx.verbose = false` и тихим
@@ -992,21 +995,32 @@ null, `limit` — null, `statistics` — false, `hits`/`matches` — true).
 - `walkSegmentEntries` — `kind: "entry"`: `heap`, `segment`, `segmentBase`,
   `address`, `prev`, `size`, `used`, `unused`, `flags`, `busy`, `internal`,
   `lfhZone`;
-- `walkLfhSubsegment` и `walkXpLfhZone` — `kind: "lfh"`: `heap`, `parent`
-  (внутренний блок/зона), `address`, `size`, `used`, `unused`, `busy`,
-  `index`;
+- `walkLfhSubsegment` и `walkXpLfhZone` — один `kind: "lfhGrid"` на
+  подсегмент/зону через `ctx.collectorGrid`: `heap`, `parent` (внутренний
+  блок/зона), `address` (первый слот), `step`, `count`, `size = step *
+  count`, `style: "lfh"|"xp"`, `is64`. Вместо миллионов объектов `lfh`
+  хранится несколько тысяч дескрипторов сеток;
+  `materializeLfhSlot(grid, index)` дочитывает состояние слота из памяти
+  (для `lfh`: байт состояния `+15`/`+7`; для `xp`: поля `Flags`/
+  `UnusedBytes` заголовка) и возвращает обычную запись `lfh` (`heap`,
+  `parent`, `address`, `size`, `used`, `unused`, `busy`, `index`);
 - `reportHeapContents` (виртуальные блоки) — `kind: "virtual"`: `heap`,
   `address`, `size`/`used` (commit в байтах, Number), `busy`, `reserve`,
   `commit` (Int64).
 
 Адреса в записях (`heap`, `address`, `segment`, `segmentBase`, `parent`,
 `reserve`, `commit`) — `Int64`; размеры/счётчики (`size`, `used`, `unused`,
-`prev`, `flags`, `index`) — `Number`/Boolean. `allocations` сортируются
-`sortHeapAllocations`: по `address`, затем `kind`, затем `size`. В кэше
-есть и свободные блоки (`busy: false`), и `internal`-обёртки LFH, и сами
-`lfh`-слоты; `findHeapAllocation` при вложенности выбирает самый
-специфичный блок (меньший размер, при равенстве приоритет `lfh` >
-`virtual` > `entry`), `heapAllocationAt` строит кэш лениво при отсутствии.
+`prev`, `flags`, `index`) — `Number`/Boolean. Сортировка ленивая:
+`heapMapCache.sorted = false` после сбора, `ensureHeapMapSorted(map)`
+вызывает `sortHeapAllocations` один раз. `sortHeapAllocations` считает
+`sortKey = addressToNumber(address)` (пользовательские адреса < 2^53) и
+сортирует по `sortKey`, затем `kind`, затем `size`. `findHeapAllocation`
+сам вызывает `ensureHeapMapSorted`; для `lfhGrid` вычисляет индекс слота по
+`step` и материализует его, при вложенности выбирает самый специфичный блок
+(меньший размер, при равенстве приоритет `lfh` > `virtual` > `entry`);
+`heapAllocationAt` строит кэш лениво при отсутствии. В кэше есть свободные
+блоки (`busy: false`), `internal`-обёртки LFH (`entry` с `internal`) и
+`lfhGrid`-сетки, покрывающие все LFH-слоты.
 
 `mm -v <address>` выводит информацию в порядке: сначала строка региона из
 кэша карты памяти (одинаково для всех видов памяти), затем детальная
