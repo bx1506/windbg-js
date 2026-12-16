@@ -969,10 +969,10 @@ Windows 8 он берётся из `FirstAllocationOffset` и на x86 встр�
   выводом/поиском вызывают `getHeapMap(false)`, т.е. строят кэш, если его
   нет. `-f` у `mm` вызывает `getHeapMap(true)` и перестраивает кэш
   принудительно.
-- **Уточнение `<unknown>`**: `heapMapOverlapsRegion(heapMap, base, end)`
+- **Уточнение `unknown`**: `heapMapOverlapsRegion(heapMap, base, end)`
   двоичным поиском по отсортированным `allocations` проверяет пересечение
   региона с аллокациями; `applyHeapMapToRegions(regions)` меняет
-  `region.kind` с `<unknown>` на `heap`. Вызывается при `buildMemoryMap()`
+  `region.kind` с `unknown` на `heap`. Вызывается при `buildMemoryMap()`
   (если `heapMapCache` уже есть) и через `applyHeapMapToMemoryMap()` после
   заполнения/обновления `heapMapCache` (в `getHeapMap` и в полном обходе
   `runHeap`), так что уже закэшированная карта памяти тоже обновляется.
@@ -1073,7 +1073,7 @@ unknown/heap выводятся без ошибок, x86-смещения TEB/PE
 ## walk.js: команда mm и кэш карты памяти
 
 ```text
-mm [address] [-v] [-stat] [-f]
+mm [address] [-v] [-stat] [-flt kind[,kind]] [-f]
 ```
 
 - Имя `mm` в WinDbg не занято: `.help mm` не находит команд (`m` — это
@@ -1085,7 +1085,7 @@ mm [address] [-v] [-stat] [-f]
   исключающий = `EndAddress+1`), `size` (Number, `end - base`), `type`
   (`MEM_*` или `""` у free), `state`, `protect`, `kind` (первое слово
   Usage маленькими буквами: `heap`, `stack`, `image`, `peb`, `teb`, `other`,
-  `free`, `<unknown>` и т.п.), `detail` (хвост Usage в скобках), `readable`
+  `free`, `unknown` и т.п.), `detail` (хвост Usage в скобках), `readable`
   (`MEM_COMMIT` без `PAGE_NOACCESS`/`PAGE_GUARD`).
 - `regions` сортируются по `base`; `readable` — склеенные соседние читаемые
   диапазоны `{ start, end }` (для `s`, чтобы элемент на границе
@@ -1120,8 +1120,15 @@ mm [address] [-v] [-stat] [-f]
   как раньше. С `-v` для одного адреса (`mm -v <address>`) после строки
   региона печатается детальная информация по виду памяти; перед этим
   `getHeapMap(false)` гарантирует наличие кэша хипов (в этом режиме он
-  строится, если отсутствует), а `<unknown>`-регионы карты памяти
+  строится, если отсутствует), а `unknown`-регионы карты памяти
   уточняются через `applyHeapMapToMemoryMap()`.
+- `mm -flt kind[,kind]` — тот же `parseKindFilter`/`kindMatchesFilter`, что
+  и у `s`. Наличие `-flt` (как и `-v <address>`) требует кэш хипов:
+  `getHeapMap(false)` + `applyHeapMapToMemoryMap()` до фильтрации.
+  Фильтруются: список `mm -v`, статистика `printMemoryStats(map, kindFilter)`
+  и одиночный адрес (`mm <address>` печатает регион только при совпадении
+  kind). Без `-v`/`-stat`/адреса печатается `regions: ...` — число
+  подходящих регионов.
 - `mm -f` — `getHeapMap(true)`: принудительно перестроить кэш карты хипов
   до обработки остальных флагов/адреса; ошибка построения печатается и
   команда завершается. Без других параметров `mm -f` также перестраивает
@@ -1141,7 +1148,7 @@ mm [address] [-v] [-stat] [-f]
     `MEMORY_MAP_KIND_WIDTH = 10`. Возможные варианты Usage из таблицы
     строк ext.dll: `image`, `peb32`, `peb64`, `teb32`, `teb64`, `stack32`,
     `stack64`, `heap`, `heap32`, `heap64`, `pageheap`, `pageheap32`,
-    `pageheap64`, `clr`, `other`, `other32`, `other64`, `free`, `<unknown>`;
+    `pageheap64`, `clr`, `other`, `other32`, `other64`, `free`, `unknown`;
     самые широкие — `pageheap32`/`pageheap64` (10).
   - `type`/`protect`/`detail` при отсутствии — `-`; `detail` хранит скобки
     (`[ID: ...]`, `[~0; ...]`, `[x64; "..."]`).
@@ -1153,7 +1160,7 @@ mm [address] [-v] [-stat] [-f]
 ## walk.js: команда s
 
 ```text
-s [-w|-d|-q] <value> [-r start end | -r start L?count] [-n count] [-v] [-c command]
+s [-w|-d|-q] <value> [-r start end | -r start L?count] [-n count] [-flt kind[,kind]] [-v] [-c command]
 ```
 
 - `-w`/`-d`/`-q` — ширина элемента 2/4/8 байт; флаги взаимоисключающие;
@@ -1182,14 +1189,23 @@ s [-w|-d|-q] <value> [-r start end | -r start L?count] [-n count] [-v] [-c comma
 - `-n count` — как везде, hex по умолчанию, только положительное; при
   достижении лимита поиск останавливается (порядок находок — по возрастанию
   адреса). Найденные адреса печатаются полной шириной по одному на строку.
+- `-flt kind[,kind]` — фильтр по `kind` региона из карты памяти; значения
+  через запятую, case-insensitive (`parseKindFilter` → `{ kinds: { ... } }`,
+  `normalizeMemoryKind`). Режим `s -flt` на старте строит `heapMapCache`
+  (если нет), берёт `memoryMapCache` и вызывает `applyHeapMapToMemoryMap()`,
+  чтобы `unknown`-регионы хипов получили `heap`. Фильтр проверяется в
+  `allowsHit(address)` до `reportHit` и в `collect` прямого поиска, поэтому
+  `-n` и `-c` считают/выполняются только для совпадений из разрешённых
+  типов; поиск при этом не останавливается на отфильтрованных находках.
 - `-v` — после адреса печатать `kind` региона из глобального кэша карты
-  памяти (используется `getMemoryMap(false)` + `findMemoryRegion`, кэш
-  строится лениво при первой находке; при ошибке/отсутствии региона или
+  памяти (используется `getMemoryMap(false)` + `findMemoryRegion`, на старте
+  `s -v` строится `heapMapCache` при отсутствии и вызывается
+  `applyHeapMapToMemoryMap`; при ошибке/отсутствии региона или
   kind печатается `-`). Без `-c` kind печатается как есть через один пробел
   после адреса. Только с `-c` колонка kind занимает
   `MEMORY_MAP_KIND_WIDTH` (10) символов и выравнивается вправо пробелами
   слева, как в `mm -v`: иначе при kind разной длины (`heap`, `stack`,
-  `<unknown>`) разделитель `|` и продолжения разъезжались бы. С `-c`
+  `unknown`) разделитель `|` и продолжения разъезжались бы. С `-c`
   колонка — `адрес` + пробел + kind ширины 10, разделитель и выравнивание
   продолжений считаются от её длины; `%x` по-прежнему заменяется только
   на адрес.

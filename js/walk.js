@@ -31,7 +31,7 @@
 //        (поток + границы из TEB), teb/peb (поля _TEB/_PEB), image
 //        (модуль, RVA, PE-секция), other (KUSER_SHARED_DATA,
 //        API_SET_NAMESPACE, raw bytes), unknown (raw bytes + эвристика);
-//        кэш карты хипов при отсутствии строится; <unknown>-регионы,
+//        кэш карты хипов при отсутствии строится; unknown-регионы,
 //        пересекающиеся с аллокациями, уточняются как heap; clr/free —
 //        только регион;
 //   mm -v — все регионы по одной строке:
@@ -40,8 +40,11 @@
 //        detail — хвост Usage в скобках или "-", readable — yes/no).
 //   mm -stat — общая статистика по памяти из кэша: итог, разбивка по
 //        state/type/kind/protect (commit) и readable.
+//   mm -flt kind[,kind] — фильтр регионов по kind (для списка -v,
+//        статистики -stat и одного адреса); кэш хипов при отсутствии
+//        строится, unknown-регионы уточняются;
 //   mm -f — принудительно перестроить кэш карты хипов (и уточнить
-//        <unknown>-регионы карты памяти).
+//        unknown-регионы карты памяти).
 //   Другие команды могут брать регион по адресу из кэша через
 //   memoryRegionAt(address); s берёт из кэша читаемые диапазоны.
 //
@@ -53,6 +56,9 @@
 //        включительно, а L?count задаёт число элементов ширины поиска;
 //        без -r поиск идёт по всей пользовательской памяти процесса;
 //   -n count — максимум найденных адресов (поиск останавливается на лимите);
+//   -flt kind[,kind] — выводить только совпадения из перечисленных типов
+//        сегментов памяти (например, -flt stack,heap); кэш карты хипов при
+//        отсутствии строится, unknown-регионы уточняются;
 //   -v — после найденного адреса печатать kind региона из кэша карты памяти
 //        (heap/stack/image/...); с -c kind остаётся после адреса перед " | ";
 //   -c command — выполнить команду WinDbg для каждого найденного адреса,
@@ -79,9 +85,9 @@
 //
 // Карта аллокаций по всем хипам (heapMapCache) не имеет отдельной команды:
 // она собирается лениво. Полный обход команды heap (без адреса хипа и без
-// -x) заодно обновляет кэш; mm -v <address> и s -v при отсутствии кэша
-// строят его; mm -f перестраивает принудительно. Если кэш уже есть, при
-// построении/обновлении карты памяти <unknown>-регионы, пересекающиеся с
+// -x) заодно обновляет кэш; mm -v <address>, s -v и s -flt при отсутствии
+// кэша строят его; mm -f перестраивает принудительно. Если кэш уже есть,
+// при построении/обновлении карты памяти unknown-регионы, пересекающиеся с
 // аллокациями, помечаются как heap.
 //
 // Общие флаги:
@@ -141,13 +147,14 @@ var commandTable = {
         run: runHeap
     },
     s: {
-        usage: 's [-w|-d|-q] <value> [-r start end | -r start L?count] [-n count] [-v] [-c command]',
+        usage: 's [-w|-d|-q] <value> [-r start end | -r start L?count] [-n count] [-flt kind[,kind]] [-v] [-c command]',
         flags: {
             '-w': 'word',
             '-d': 'dword',
             '-q': 'qword',
             '-r': { name: 'range', parse: parseRange, optional: true },
             '-n': { name: 'limit', parse: parseLimit },
+            '-flt': { name: 'kindFilter', parse: parseKindFilter },
             '-v': 'verbose'
         },
         attrs: [
@@ -156,10 +163,11 @@ var commandTable = {
         run: runS
     },
     mm: {
-        usage: 'mm [address] [-v] [-stat] [-f]',
+        usage: 'mm [address] [-v] [-stat] [-flt kind[,kind]] [-f]',
         flags: {
             '-v': 'verbose',
             '-stat': 'statistics',
+            '-flt': { name: 'kindFilter', parse: parseKindFilter },
             '-f': 'forceHeap'
         },
         attrs: [
@@ -4677,7 +4685,7 @@ function runHeap(attrs, flags) {
 //     через ctx.collector;
 //   - mm -v <address> и s -v строят его при отсутствии (getHeapMap(false));
 //   - mm -f перестраивает принудительно (getHeapMap(true));
-//   - если кэш есть, applyHeapMapToRegions помечает <unknown>-регионы
+//   - если кэш есть, applyHeapMapToRegions помечает unknown-регионы
 //     карты памяти, пересекающиеся с аллокациями, как heap.
 // Запись — обычный объект:
 //   { kind: "entry"|"lfh"|"virtual", heap, address, size, used, busy, ... }
@@ -4850,7 +4858,7 @@ function heapMapOverlapsRegion(heapMap, base, end) {
     return false;
 }
 
-// Если кэш аллокаций уже есть, уточняет kind у <unknown>-регионов: они
+// Если кэш аллокаций уже есть, уточняет kind у unknown-регионов: они
 // могут быть частью хипов, которые !address не распознал.
 function applyHeapMapToRegions(regions) {
     if (heapMapCache === null) {
@@ -4860,7 +4868,7 @@ function applyHeapMapToRegions(regions) {
     for (var i = 0; i < regions.length; i++) {
         var region = regions[i];
 
-        if (String(region.kind || "").toLowerCase() !== "<unknown>") {
+        if (normalizeMemoryKind(region.kind) !== "unknown") {
             continue;
         }
 
@@ -5149,7 +5157,7 @@ function addressDelta(later, earlier) {
 //   state       — MEM_FREE/MEM_RESERVE/MEM_COMMIT;
 //   protect     — строка PAGE_* (может быть пустой);
 //   kind        — признак принадлежности из Usage маленькими буквами:
-//                 heap, stack, image, other, free, <unknown> и т.п.;
+//                 heap, stack, image, other, free, unknown и т.п.;
 //   detail      — хвост Usage в скобках (ID кучи, номер потока, путь модуля);
 //   readable    — state == MEM_COMMIT без PAGE_NOACCESS/PAGE_GUARD.
 // ---------------------------------------------------------------------------
@@ -5160,7 +5168,7 @@ var memoryMapCache = null;
 // Usage, которые выдаёт !address (таблица строк в ext.dll):
 // image, peb32, peb64, teb32, teb64, stack32, stack64, heap, heap32, heap64,
 // pageheap, pageheap32, pageheap64, clr, other, other32, other64, free,
-// <unknown>. Самая широкая строка — pageheap32/pageheap64 (10 символов).
+// unknown. Самая широкая строка — pageheap32/pageheap64 (10 символов).
 var MEMORY_MAP_KIND_WIDTH = 10;
 
 // Правое выравнивание строки пробелами слева.
@@ -5249,10 +5257,10 @@ function buildMemoryMap() {
             var bracket = usage.indexOf("[");
 
             if (bracket >= 0) {
-                kind = usage.substring(0, bracket).trim().toLowerCase();
+                kind = normalizeMemoryKind(usage.substring(0, bracket));
                 detail = usage.substring(bracket).trim();
             } else {
-                kind = usage.toLowerCase();
+                kind = normalizeMemoryKind(usage);
             }
         }
 
@@ -5321,7 +5329,7 @@ function buildMemoryMap() {
         }
     }
 
-    // Если кэш хиповых аллокаций уже есть, уточняем kind у <unknown>.
+    // Если кэш хиповых аллокаций уже есть, уточняем kind у unknown-регионов.
     applyHeapMapToRegions(regions);
 
     return {
@@ -5482,19 +5490,26 @@ function memoryStatLines(stats) {
 }
 
 // Общая статистика по памяти из кэша карты: итог, разбивка по state,
-// type, kind, protect (только MEM_COMMIT) и readable.
-function printMemoryStats(map) {
+// type, kind, protect (только MEM_COMMIT) и readable. Если передан
+// фильтр kindFilter, учитываются только подходящие по kind регионы.
+function printMemoryStats(map, kindFilter) {
     var stateStats = {};
     var typeStats = {};
     var kindStats = {};
     var protectStats = {};
     var totalSize = 0;
+    var totalCount = 0;
     var readableCount = 0;
     var readableSize = 0;
 
     for (var i = 0; i < map.regions.length; i++) {
         var region = map.regions[i];
 
+        if (!kindMatchesFilter(kindFilter, region.kind)) {
+            continue;
+        }
+
+        totalCount++;
         totalSize += region.size;
         addMemoryStat(stateStats, region.state, region.size);
         addMemoryStat(typeStats, region.type || "-", region.size);
@@ -5511,7 +5526,7 @@ function printMemoryStats(map) {
     }
 
     host.diagnostics.debugLog(
-        "memory: regions ", formatCount(map.regions.length),
+        "memory: regions ", formatCount(totalCount),
         "  size ", formatCount(totalSize),
         " ", formatHumanSize(totalSize), "\n");
 
@@ -5544,8 +5559,50 @@ function printMemoryStats(map) {
 // от частного к общему, строка региона печатается вызывающим последней.
 // ---------------------------------------------------------------------------
 
+function normalizeMemoryKind(kind) {
+    var lower = String(kind || "").trim().toLowerCase();
+
+    return lower === "<unknown>" ? "unknown" : lower;
+}
+
+// Разбирает -flt kind[,kind]: список типов сегментов памяти для s и mm.
+function parseKindFilter(text) {
+    var raw = String(text);
+    var tokens = raw.split(",");
+    var kinds = {};
+    var count = 0;
+
+    for (var i = 0; i < tokens.length; i++) {
+        var token = tokens[i].trim();
+
+        if (!token) {
+            throw new Error("invalid kind filter: " + raw);
+        }
+
+        var kind = normalizeMemoryKind(token);
+        kinds[kind] = true;
+        count++;
+    }
+
+    if (count === 0) {
+        throw new Error("invalid kind filter: " + raw);
+    }
+
+    return { kinds: kinds };
+}
+
+function kindMatchesFilter(kindFilter, kind) {
+    if (kindFilter === null || kindFilter === undefined) {
+        return true;
+    }
+
+    var normalized = normalizeMemoryKind(kind);
+    return Object.prototype.hasOwnProperty.call(
+        kindFilter.kinds, normalized);
+}
+
 function parseMemoryKindInfo(kind) {
-    var lower = String(kind || "").toLowerCase();
+    var lower = normalizeMemoryKind(kind);
     var match = /^(pageheap|heap|stack|teb|peb|other)(32|64)$/.exec(lower);
 
     if (match) {
@@ -6388,14 +6445,18 @@ function reportMemoryExtra(address, region, map, digits) {
 //   mm            — перестроить кэш и напечатать число регионов;
 //   mm <address>  — регион, которому принадлежит адрес (из кэша);
 //   mm -v <address> — регион + детальная информация по виду памяти;
-//        кэш хипов при отсутствии строится, <unknown> уточняется как heap;
+//        кэш хипов при отсутствии строится, unknown уточняется как heap;
 //   mm -v         — все регионы по одной строке (из кэша);
+//   mm -v -flt    — только регионы перечисленных kind;
 //   mm -stat      — общая статистика по памяти (из кэша);
 //   mm -f         — принудительно перестроить кэш карты хипов.
 function runMemoryMap(attrs, flags) {
     var verbose = !!(flags && flags.verbose);
     var statistics = !!(flags && flags.statistics);
     var forceHeap = !!(flags && flags.forceHeap);
+    var kindFilter = flags && flags.kindFilter !== undefined
+        ? flags.kindFilter
+        : null;
     var hasAddress = attrs.address !== undefined;
     var map;
 
@@ -6406,6 +6467,18 @@ function runMemoryMap(attrs, flags) {
             host.diagnostics.debugLog(
                 "error: cannot build heap map: ", error.message, "\n");
             return;
+        }
+    }
+
+    // -flt и режим детальной печати по адресу требуют достоверных типов
+    // регионов: строим кэш хипов, если его нет, и уточняем unknown по нему.
+    if (!forceHeap && (kindFilter !== null || (hasAddress && verbose))) {
+        try {
+            getHeapMap(false);
+            applyHeapMapToMemoryMap();
+        } catch (error) {
+            host.diagnostics.debugLog(
+                "error: cannot build heap map: ", error.message, "\n");
         }
     }
 
@@ -6421,22 +6494,10 @@ function runMemoryMap(attrs, flags) {
     }
 
     if (hasAddress) {
-        // Режим детальной печати по адресу: кэш карты хипов должен быть
-        // построен (если его нет), чтобы уточнить <unknown>-регионы и
-        // показать сведения об аллокации.
-        if (verbose) {
-            try {
-                getHeapMap(false);
-                applyHeapMapToMemoryMap();
-            } catch (error) {
-                host.diagnostics.debugLog(
-                    "error: cannot build heap map: ", error.message, "\n");
-            }
-        }
-
         var region = findMemoryRegion(map, attrs.address);
 
-        if (region !== null) {
+        if (region !== null &&
+            kindMatchesFilter(kindFilter, region.kind)) {
             // Строка региона из кэша карты памяти идёт первой для всех видов
             // памяти; -v добавляет детальную информацию после неё.
             host.diagnostics.debugLog(
@@ -6456,7 +6517,7 @@ function runMemoryMap(attrs, flags) {
         }
 
         if (statistics) {
-            printMemoryStats(map);
+            printMemoryStats(map, kindFilter);
         }
 
         return;
@@ -6464,25 +6525,37 @@ function runMemoryMap(attrs, flags) {
 
     if (verbose) {
         for (var i = 0; i < map.regions.length; i++) {
+            if (!kindMatchesFilter(kindFilter, map.regions[i].kind)) {
+                continue;
+            }
+
             host.diagnostics.debugLog(
                 formatMemoryRegion(
                     map.regions[i], map.addressWidth, map.sizeWidth), "\n");
         }
 
         if (statistics) {
-            printMemoryStats(map);
+            printMemoryStats(map, kindFilter);
         }
 
         return;
     }
 
     if (statistics) {
-        printMemoryStats(map);
+        printMemoryStats(map, kindFilter);
         return;
     }
 
+    var regionCount = 0;
+
+    for (var r = 0; r < map.regions.length; r++) {
+        if (kindMatchesFilter(kindFilter, map.regions[r].kind)) {
+            regionCount++;
+        }
+    }
+
     host.diagnostics.debugLog(
-        "regions: ", formatCount(map.regions.length), "\n");
+        "regions: ", formatCount(regionCount), "\n");
 }
 
 // Приводит разобранный -r (или его отсутствие) к началу и исключающей
@@ -6561,6 +6634,9 @@ function runS(attrs, flags) {
 
     var limit = flags && flags.limit !== undefined ? flags.limit : null;
     var command = flags && flags.command ? flags.command : null;
+    var kindFilter = flags && flags.kindFilter !== undefined
+        ? flags.kindFilter
+        : null;
     // -v включает вывод kind после найденного адреса.
     var showKind = !!(flags && flags.verbose);
     var pattern;
@@ -6586,10 +6662,10 @@ function runS(attrs, flags) {
     var kindMapLoaded = false;
     var kindMap = null;
 
-    // Режим детальной печати s -v: кэш карты хипов должен существовать
-    // (строим, если его нет), а <unknown>-регионы карты памяти уточняются
-    // по нему до первого вывода kind.
-    if (showKind) {
+    // Режимы s -v и s -flt: кэш карты хипов должен существовать (строим,
+    // если его нет), а unknown-регионы карты памяти уточняются по нему до
+    // первого вывода/фильтрации kind.
+    if (showKind || kindFilter !== null) {
         kindMapLoaded = true;
 
         try {
@@ -6606,8 +6682,8 @@ function runS(attrs, flags) {
         }
     }
 
-    // kind региона для -v из карты памяти; ошибка построения не ломает
-    // поиск (kind "-").
+    // kind региона из карты памяти; ошибка построения не ломает поиск
+    // (kind "-").
     function regionKind(address) {
         if (!kindMapLoaded) {
             kindMapLoaded = true;
@@ -6629,10 +6705,22 @@ function runS(attrs, flags) {
             return "-";
         }
 
-        return region.kind.toLowerCase();
+        return normalizeMemoryKind(region.kind);
+    }
+
+    function allowsHit(address) {
+        if (kindFilter === null) {
+            return true;
+        }
+
+        return kindMatchesFilter(kindFilter, regionKind(address));
     }
 
     function reportHit(address) {
+        if (!allowsHit(address)) {
+            return;
+        }
+
         var hex = toHexAddress(address, digits);
         var column = hex;
 
@@ -6641,7 +6729,7 @@ function runS(attrs, flags) {
 
             // Без -c выравнивать нечего: печатаем kind сразу после адреса.
             // С -c колонка kind фиксированной ширины (как в mm -v), иначе
-            // при разных kind (heap/stack/<unknown>/...) "|" и продолжения
+            // при разных kind (heap/stack/unknown/...) "|" и продолжения
             // команды разъезжались бы.
             column += " " + (command
                 ? padLeftText(kind, MEMORY_MAP_KIND_WIDTH)
@@ -6728,6 +6816,10 @@ function runS(attrs, flags) {
         var enough = false;
 
         function collect(address) {
+            if (!allowsHit(address)) {
+                return false;
+            }
+
             hits.push(address);
 
             if (limit !== null && hits.length >= limit) {
