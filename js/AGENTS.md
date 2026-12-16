@@ -5,7 +5,7 @@
 ## Файлы
 
 - Скрипты: `js\`.
-- `walk.js` — обход `std::list` и `std::map`, команды `list`, `tree`, `heap`, `s`, `mm`.
+- `walk.js` — обход `std::list` и `std::map`, команды `list`, `tree`, `heap`, `hm`, `s`, `mm`.
 - Комментарии в коде — на русском.
 - Не коммить без явного указания пользователя.
 
@@ -952,6 +952,53 @@ Windows 8 он берётся из `FirstAllocationOffset` и на x86 встр�
 `RtlpLFHKey` (`eaafe2e0` на 2600 x86, `8de745f1` на 3790 x86,
 `9912ab1cc1` на 3790 x64). На 3790 x86 публичные символы ntdll без типов,
 поэтому это же проверило всю запасную таблицу смещений.
+
+## walk.js: команда hm и кэш карты аллокаций
+
+```text
+hm
+```
+
+- `hm` без параметров перестраивает и кэширует глобальный `heapMapCache`
+  (`{ heaps, allocations, problems }`), используя существующий обход
+  `heap`: `collectProcessHeaps` + `classifyHeap` + `reportHeapContents`.
+  Печатает `heaps: 0x.. (N)`, `allocations: 0x.. (N)` и `problems: N`
+  (только если проблем > 0).
+- Обход для `hm` идёт с `ctx.verbose = false` и тихим `out` из
+  `createSilentHeapOut()` (все методы — no-op, `target`/`filter` — null,
+  `limit` — null, `statistics` — false, `hits`/`matches` — true), поэтому
+  ничего не печатается и не строятся гистограммы. Ошибки обхода
+  подавляются, но `reportHeapContents` возвращает их число в `problems`.
+- Записи собираются через необязательный хук `ctx.collector(record)`.
+  Вызовы стоят в обходе вне `ctx.verbose`/фильтров, чтобы карта не зависела
+  от режима печати:
+  - `walkSegmentEntries` — `kind: "entry"`, поля `heap`, `segment`,
+    `segmentBase`, `address`, `prev`, `size`, `used`, `unused`, `flags`,
+    `busy`, `internal`, `lfhZone`;
+  - `walkLfhSubsegment` и `walkXpLfhZone` — `kind: "lfh"`, поля `heap`,
+    `parent` (внутренний блок/зона), `address`, `size`, `used`, `unused`,
+    `busy`, `index`;
+  - `reportHeapContents` (виртуальные блоки) — `kind: "virtual"`, поля
+    `heap`, `address`, `size`/`used` (commit в байтах, Number), `busy`,
+    `reserve`, `commit` (Int64).
+- Адреса в записях (`heap`, `address`, `segment`, `segmentBase`, `parent`,
+  `reserve`, `commit`) — `Int64`; размеры/счётчики (`size`, `used`,
+  `unused`, `prev`, `flags`, `index`) — `Number`/Boolean.
+  `allocations` после обхода сортируются по `address`, затем по `kind` и
+  `size`.
+- `hm` включает и свободные блоки (`busy: false`), и `internal`-обёртки
+  LFH, и сами `lfh`-слоты; для поиска по адресу позже нужно учитывать
+  вложенность (internal entry содержит lfhEntry).
+- `getHeapMap(force)` — доступ к кэшу для других команд (`force === true`
+  перестраивает; при ошибке старый кэш не затирается). Нехепы
+  (`segment_heap`, unknown) пропускаются; в `heaps` хранится исходный
+  список куч процесса из `collectProcessHeaps`.
+- Хук `ctx.collector` необязателен: `heap` его не задаёт и работает как
+  раньше. Символ `lfhKeySymbolAddress` в `buildHeapMap` сбрасывается, как в
+  `runHeap`, чтобы ключ LFH мог разрешиться заново.
+- Проверено на v2-дампе: `hm` дал 5 куч и 1168 аллокаций = 339 `entry` +
+  828 `lfh` + 1 `virtual`; суммы `stats:` из `heap -v` совпали
+  (entries 339, lfh 828, virtualBlock 1).
 
 ## walk.js: команда mm и кэш карты памяти
 

@@ -13,6 +13,7 @@
 //   dx @$scriptContents.cmd("heap -v")
 //   dx @$scriptContents.cmd("heap 01526000")
 //   dx @$scriptContents.cmd("heap -x 01526030")
+//   dx @$scriptContents.cmd("hm")
 //   dx @$scriptContents.cmd("s -w 5a4d -r 00007ff6`ce070000 L?1")
 //   dx @$scriptContents.cmd("s -d fedcba00 -n 5")
 //   dx @$scriptContents.cmd("s -q 1122334455667788 -r 01526000 01526010")
@@ -66,6 +67,11 @@
 //        Без -v печатается только количество хипов.
 //   -x <address> — напечатать блок, которому принадлежит адрес, и его предков.
 //        С адресом хипа ищет только в нём. Если адрес ничей — ничего не печатает.
+//
+// Команда hm: построить и закэшировать (heapMapCache) карту аллокаций по
+//   всем хипам тем же обходом, что и heap: обычные записи, LFH-блоки,
+//   ранний LFH XP/2003 и виртуальные блоки. Печатает heaps/allocations и
+//   problems (если есть). Кэш доступен другим командам через getHeapMap().
 //
 // Общие флаги:
 //   -v — подробный вывод: адрес на строку;
@@ -122,6 +128,11 @@ var commandTable = {
             { name: 'address', parse: parseAddress, required: false }
         ],
         run: runHeap
+    },
+    hm: {
+        usage: 'hm',
+        attrs: [],
+        run: runHeapMap
     },
     s: {
         usage: 's [-w|-d|-q] <value> [-r start end | -r start L?count] [-n count] [-v|-vv] [-c command]',
@@ -2421,6 +2432,27 @@ function walkSegmentEntries(segment, ranges, ctx) {
             }
         }
 
+        // Сбор карты аллокаций для hm: запись обычного блока кучи.
+        if (ctx.collector) {
+            ctx.collector({
+                kind: "entry",
+                heap: ctx.heap,
+                segment: segment,
+                segmentBase: base,
+                address: current,
+                prev: decoded.prev,
+                size: decoded.size,
+                used: decoded.busy
+                    ? decoded.size - decoded.unused
+                    : decoded.size,
+                unused: decoded.unused,
+                flags: decoded.flags,
+                busy: decoded.busy,
+                internal: isLfhInternalBlock(decoded, ctx.format),
+                lfhZone: xpZone !== null
+            });
+        }
+
         if (ctx.verbose && !ctx.out.exhausted()) {
             // used — полезный размер, в скобках unused: по нему видно,
             // сколько места съедено округлением.
@@ -3598,9 +3630,25 @@ function walkLfhSubsegment(block, blockSize, ctx) {
         }
 
         result.blocks++;
+        var recordUsed = busy ? step - unused : step;
+
+        // Сбор карты аллокаций для hm: запись LFH-блока.
+        if (ctx.collector) {
+            ctx.collector({
+                kind: "lfh",
+                heap: ctx.heap,
+                parent: block,
+                address: entry,
+                size: step,
+                used: recordUsed,
+                unused: unused,
+                busy: busy,
+                index: index
+            });
+        }
 
         if (ctx.verbose) {
-            var lfhUsed = busy ? step - unused : step;
+            var lfhUsed = recordUsed;
 
             if (!ctx.out.exhausted() && ctx.out.matches(lfhUsed) &&
                 ctx.out.hits(entry, step)) {
@@ -3791,6 +3839,21 @@ function walkXpLfhZone(entry, blockSize, zone, ctx) {
         }
 
         result.blocks++;
+
+        // Сбор карты аллокаций для hm: запись блока раннего LFH (XP/2003).
+        if (ctx.collector) {
+            ctx.collector({
+                kind: "lfh",
+                heap: ctx.heap,
+                parent: entry,
+                address: header,
+                size: zone.step,
+                used: usedSize,
+                unused: unused,
+                busy: busy,
+                index: index
+            });
+        }
 
         if (ctx.verbose && !ctx.out.exhausted() && ctx.out.matches(usedSize) &&
             ctx.out.hits(header, zone.step)) {
@@ -3992,6 +4055,23 @@ function reportHeapContents(heap, kind, ctx) {
         for (var v = 0; v < blocks.length; v++) {
             var reserve = readPointerAt(blocks[v].add(ctx.offsets.vaReserve));
             var commit = readPointerAt(blocks[v].add(ctx.offsets.vaCommit));
+
+            // Сбор карты аллокаций для hm: виртуальный блок кучи.
+            if (ctx.collector) {
+                var commitSize = addressDelta(
+                    commit, host.parseInt64("0", 16));
+
+                ctx.collector({
+                    kind: "virtual",
+                    heap: heap,
+                    address: blocks[v],
+                    size: commitSize,
+                    used: commitSize,
+                    busy: true,
+                    reserve: reserve,
+                    commit: commit
+                });
+            }
 
             // virtualBlock — конечный элемент, но у него нет used, поэтому
             // фильтру по размеру он не соответствует и при -flt не печатается
@@ -4565,6 +4645,156 @@ function runHeap(attrs, flags) {
     if (totalProblems > 0) {
         host.diagnostics.debugLog(
             "problems: " + totalProblems + "\n");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Карта аллокаций по всем хипам: глобальный кэш на скрипт, команда hm.
+//
+// hm обходит все хипы процесса тем же кодом, что и heap (сегменты, записи,
+// LFH-блоки, ранний LFH XP/2003, виртуальные блоки), но вместо печати
+// складывает записи в heapMapCache.allocations. Запись — обычный объект:
+//   { kind: "entry"|"lfh"|"virtual", heap, address, size, used, busy, ... }
+// Для entry дополнительно segment/segmentBase/prev/unused/flags/internal/
+// lfhZone; для lfh — parent/unused/index; для virtual — reserve/commit.
+// Адреса (heap/address/segment/parent/reserve/commit) — Int64, размеры —
+// Number (size, used, unused, prev, flags). allocations отсортированы по
+// address. Другие команды могут брать кэш через getHeapMap(force).
+// ---------------------------------------------------------------------------
+
+var heapMapCache = null;
+
+// Пустой out для reportHeapContents: обход идёт без печати, ошибки не
+// выводятся, лимитов и фильтров нет.
+function createSilentHeapOut() {
+    return {
+        target: null,
+        filter: null,
+        statistics: false,
+        lfhKeyError: false,
+        printed: 0,
+        limit: null,
+        pending: [],
+        found: false,
+        write: function () {},
+        stat: function () {},
+        exhausted: function () { return false; },
+        matches: function () { return true; },
+        contains: function () { return false; },
+        hits: function () { return true; },
+        startHeap: function () {},
+        reset: function () {},
+        context: function () {},
+        final: function () {},
+        info: function () {},
+        error: function () {},
+        flush: function () {}
+    };
+}
+
+// Строит заново карту аллокаций по всем кучам процесса.
+function buildHeapMap() {
+    // Как в runHeap: даём следующей команде шанс заново разрешить
+    // ntdll!RtlpLFHKey после возможной догрузки символов.
+    lfhKeySymbolAddress = undefined;
+
+    var pointerSize = getPointerSize();
+    var allocations = [];
+    var out = createSilentHeapOut();
+    var ctx = {
+        pointerSize: pointerSize,
+        is64: pointerSize === 8,
+        digits: pointerSize * 2,
+        offsets: getHeapWalkOffsets(pointerSize),
+        format: getHeapFormat(pointerSize),
+        out: out,
+        verbose: false,
+        heap: null,
+        encoding: null,
+        lfhKey: null,
+        collector: function (record) {
+            allocations.push(record);
+        }
+    };
+    var pebOffsets = getHeapOffsets(pointerSize);
+    var listLayout = getHeapListLayout(pointerSize);
+    var collected = collectProcessHeaps(pebOffsets, listLayout, null);
+    var heaps = collected.heaps;
+    var totalProblems = 0;
+
+    for (var i = 0; i < heaps.length; i++) {
+        var heapAddress = heaps[i];
+        out.startHeap();
+
+        var kind = "unknown";
+
+        try {
+            kind = classifyHeap(heapAddress, pebOffsets).kind;
+        } catch (error) {
+            kind = "unknown";
+        }
+
+        if (kind !== "heap") {
+            continue;
+        }
+
+        var result = reportHeapContents(heapAddress, kind, ctx);
+        totalProblems += result.problems;
+    }
+
+    allocations.sort(function (left, right) {
+        var byAddress = compareAddress(left.address, right.address);
+
+        if (byAddress !== 0) {
+            return byAddress;
+        }
+
+        if (left.kind !== right.kind) {
+            return left.kind < right.kind ? -1 : 1;
+        }
+
+        return left.size - right.size;
+    });
+
+    return {
+        heaps: heaps,
+        allocations: allocations,
+        problems: totalProblems
+    };
+}
+
+// Доступ к кэшу карты аллокаций; force === true перестраивает его.
+// При ошибке построения старый кэш не затирается.
+function getHeapMap(force) {
+    if (!force && heapMapCache !== null) {
+        return heapMapCache;
+    }
+
+    var map = buildHeapMap();
+    heapMapCache = map;
+    return map;
+}
+
+// Команда hm: построить/обновить и закэшировать карту аллокаций по всем
+// хипам. Печатает только сводку; сами записи остаются в heapMapCache.
+function runHeapMap(attrs, flags) {
+    var map;
+
+    try {
+        map = getHeapMap(true);
+    } catch (error) {
+        host.diagnostics.debugLog(
+            "error: cannot build heap map: ", error.message, "\n");
+        return;
+    }
+
+    host.diagnostics.debugLog(
+        "heaps: ", formatCount(map.heaps.length), "\n");
+    host.diagnostics.debugLog(
+        "allocations: ", formatCount(map.allocations.length), "\n");
+
+    if (map.problems > 0) {
+        host.diagnostics.debugLog("problems: ", map.problems, "\n");
     }
 }
 
