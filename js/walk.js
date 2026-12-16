@@ -13,6 +13,20 @@
 //   dx @$scriptContents.cmd("heap -v")
 //   dx @$scriptContents.cmd("heap 01526000")
 //   dx @$scriptContents.cmd("heap -x 01526030")
+//   dx @$scriptContents.cmd("s -w 5a4d -r 00007ff6`ce070000 L?1")
+//   dx @$scriptContents.cmd("s -d fedcba00 -n 5")
+//   dx @$scriptContents.cmd("s -q 1122334455667788 -r 01526000 01526010")
+//
+// Команда s: поиск одного значения в памяти.
+//   -w/-d/-q — искать слово (2 байта), dword (4) или qword (8); без флага —
+//        байт (как у native s по умолчанию);
+//   value — одно значение, по умолчанию hex, 0n — десятичное;
+//   -r start end | -r start L?count — диапазон в семантике native s: end
+//        включительно, а L?count задаёт число элементов ширины поиска;
+//        без -r поиск идёт по всей пользовательской памяти процесса;
+//   -n count — максимум найденных адресов (поиск останавливается на лимите);
+//   -c command — выполнить команду WinDbg для каждого найденного адреса,
+//        %x заменяется на hex-адрес; команда идёт последней.
 //
 // Команда list: node (обязательный), nextOffset, prevOffset (необязательные).
 //   nextOffset — смещение поля со ссылкой на следующий узел, по умолчанию 0;
@@ -88,6 +102,20 @@ var commandTable = {
             { name: 'address', parse: parseAddress, required: false }
         ],
         run: runHeap
+    },
+    s: {
+        usage: 's [-w|-d|-q] <value> [-r start end | -r start L?count] [-n count] [-c command]',
+        flags: {
+            '-w': 'word',
+            '-d': 'dword',
+            '-q': 'qword',
+            '-r': { name: 'range', parse: parseRange, optional: true },
+            '-n': { name: 'limit', parse: parseLimit }
+        },
+        attrs: [
+            { name: 'value', required: true }
+        ],
+        run: runS
     }
 };
 
@@ -4504,5 +4532,576 @@ function runHeap(attrs, flags) {
     if (totalProblems > 0) {
         host.diagnostics.debugLog(
             "problems: " + totalProblems + "\n");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Поиск по памяти: команда s.
+//
+// -r принимает диапазон в родной семантике WinDbg s: "A B" (B включительно)
+// или "A L?N". Для -w/-d/-q N в L?N считается в элементах ширины поиска, а
+// не в байтах — так же, как у native s (проверено на 00007ff6`ce070000:
+// s -w base L?2 находит слово по base+2). Без -r ищем по всей пользовательской
+// памяти: регионы берутся один раз из !address, чтобы не перебирать
+// гигабайты MEM_FREE/MEM_RESERVE. Для небольших явных диапазонов !address не
+// вызывается: чтение идёт напрямую, а нечитаемые куски молча пропускаются.
+//
+// Адреса кандидатов выровнены относительно начала диапазона с шагом ширины
+// поиска (native s ищет так же: при старте с нечётного адреса слово ищется от
+// него, а не от абсолютной границы). В режиме A B последний кандидат может
+// начинаться до B, даже если его элемент выходит за B — это тоже поведение
+// native s.
+// ---------------------------------------------------------------------------
+
+var SEARCH_DIRECT_LIMIT = 0x10000;  // явный диапазон до 64 КБ читаем напрямую
+var SEARCH_CHUNK_BYTES = 0x10000;   // размер одного чтения при поиске
+var SEARCH_LEAF_BYTES = 0x100;      // минимальный блок при дроблении ошибки чтения
+
+// Разбирает -r: "A B" (B включительно) или "A L?N".
+// Ширина поиска нужна только для L?N, поэтому длина разрешается в runS.
+function parseRange(first, second) {
+    if (second === undefined) {
+        throw new Error("missing range end");
+    }
+
+    var start = parseRangeAddress(first);
+    var token = String(second).trim();
+    var countText = null;
+
+    if (/^[lL]\?/.test(token)) {
+        countText = token.substring(2);
+    } else if (/^[lL][0-9a-fA-F]+$/.test(token)) {
+        countText = token.substring(1);
+    }
+
+    if (countText !== null) {
+        var count;
+
+        try {
+            count = parseInteger(countText, "range length");
+        } catch (error) {
+            throw new Error("invalid range length: " + token);
+        }
+
+        if (count < 0) {
+            throw new Error("invalid range length: " + token);
+        }
+        return { start: start, count: count };
+    }
+
+    var end = parseRangeAddress(token);
+    if (compareAddress(end, start) < 0) {
+        throw new Error("invalid range: end is before start");
+    }
+
+    return { start: start, end: end };
+}
+
+// Адрес границы диапазона: hex/0n как в остальных командах, а если не
+// разобралось — выражение WinDbg (символ, @$peb, ntdll+1000 и т.п.).
+function parseRangeAddress(text) {
+    var raw = String(text).trim();
+    var plain = raw.replace(/`/g, "");
+
+    try {
+        return parseAddress(plain);
+    } catch (error) {
+        try {
+            return evaluateAddress(raw);
+        } catch (error2) {
+            throw new Error("invalid address: " + text);
+        }
+    }
+}
+
+// Разбирает одно значение поиска в hex-байты little-endian.
+// Возвращает { low, high } — беззнаковые 32-битные половины; для -w/-d
+// старшая половина нулевая. Поддерживаются 0x, 0n (десятичное), обратные
+// кавычки-разделители и один знак +.
+function parseSearchValue(text, width) {
+    var raw = String(text).trim().replace(/`/g, "");
+    var original = text;
+
+    if (raw.charAt(0) === "+") {
+        raw = raw.substring(1);
+    }
+
+    if (raw === "" || raw.charAt(0) === "-") {
+        throw new Error("invalid value: " + original);
+    }
+
+    var radix = 16;
+    var prefix = raw.substring(0, 2).toLowerCase();
+
+    if (prefix === "0x") {
+        raw = raw.substring(2);
+    } else if (prefix === "0n") {
+        radix = 10;
+        raw = raw.substring(2);
+    }
+
+    if (radix === 10 && !/^[0-9]+$/.test(raw)) {
+        throw new Error("invalid value: " + original);
+    }
+
+    if (radix === 16 && !/^[0-9a-f]+$/i.test(raw)) {
+        throw new Error("invalid value: " + original);
+    }
+
+    var bytes = [0, 0, 0, 0, 0, 0, 0, 0];
+
+    if (radix === 10) {
+        // Десятичное число в байты: умножение на 10 с переносом. Так
+        // обходимся без BigInt (в Chakra его нет) и без потери точности.
+        for (var d = 0; d < raw.length; d++) {
+            var carry = raw.charCodeAt(d) - 48;
+
+            for (var bi = 0; bi < width; bi++) {
+                var cur = bytes[bi] * 10 + carry;
+                bytes[bi] = cur & 0xff;
+                carry = Math.floor(cur / 256);
+            }
+
+            if (carry > 0) {
+                throw new Error("value does not fit: " + original);
+            }
+        }
+    } else {
+        var trimmed = raw.replace(/^0+/, "");
+
+        if (trimmed.length > width * 2) {
+            throw new Error("value does not fit: " + original);
+        }
+
+        var index = 0;
+        for (var pos = trimmed.length - 1; pos >= 0; pos -= 2, index++) {
+            var pair = pos - 1 >= 0
+                ? trimmed.substring(pos - 1, pos + 1)
+                : trimmed.substring(pos, pos + 1);
+            bytes[index] = parseInt(pair, 16);
+        }
+    }
+
+    var low = bytes[0] + bytes[1] * 0x100 +
+              bytes[2] * 0x10000 + bytes[3] * 0x1000000;
+    var high = bytes[4] + bytes[5] * 0x100 +
+               bytes[6] * 0x10000 + bytes[7] * 0x1000000;
+
+    return { low: low >>> 0, high: high >>> 0 };
+}
+
+// Разница адресов later - earlier как Number. Для пользовательских адресов
+// (до 2^47) разница точна; нужна только для длин диапазонов и смещений.
+function addressDelta(later, earlier) {
+    var high = later.getHighPart() - earlier.getHighPart();
+    var low = (later.getLowPart() >>> 0) - (earlier.getLowPart() >>> 0);
+
+    return high * 0x100000000 + low;
+}
+
+// Читаемые регионы из !address: только MEM_COMMIT и без PAGE_NOACCESS /
+// PAGE_GUARD. Один вызов на команду; прогресс "Building memory map" и
+// заголовки просто не подходят под формат строк региона и пропускаются.
+function readReadableRegions() {
+    var regions = [];
+    var output = host.namespace.Debugger.Utility.Control
+        .ExecuteCommand("!address");
+
+    for (var line of output) {
+        var text = String(line).trim();
+
+        if (!text) {
+            continue;
+        }
+
+        if (text.charAt(0) === "+") {
+            text = text.substring(1).trim();
+        }
+
+        var tokens = text.split(/\s+/);
+
+        if (tokens.length < 5) {
+            continue;
+        }
+
+        var baseText = tokens[0].replace(/`/g, "");
+        var endText = tokens[1].replace(/`/g, "");
+        var sizeText = tokens[2].replace(/`/g, "");
+
+        if (!/^[0-9a-f]+$/i.test(baseText) ||
+            !/^[0-9a-f]+$/i.test(endText) ||
+            !/^[0-9a-f]+$/i.test(sizeText)) {
+            continue;
+        }
+
+        var stateIndex = -1;
+        var state = "";
+
+        for (var i = 3; i < tokens.length && i < 8; i++) {
+            if (/^MEM_(COMMIT|RESERVE|FREE)$/.test(tokens[i])) {
+                state = tokens[i];
+                stateIndex = i;
+                break;
+            }
+        }
+
+        if (stateIndex < 0 || state !== "MEM_COMMIT") {
+            continue;
+        }
+
+        var protect = "";
+
+        for (var j = stateIndex + 1; j < tokens.length; j++) {
+            if (/^PAGE_/i.test(tokens[j]) || tokens[j] === "|") {
+                protect += " " + tokens[j];
+            } else {
+                break;
+            }
+        }
+
+        if (/PAGE_NOACCESS/i.test(protect) || /PAGE_GUARD/i.test(protect)) {
+            continue;
+        }
+
+        var start = host.parseInt64(baseText, 16);
+        var end = host.parseInt64(endText, 16);
+
+        if (compareAddress(end, start) > 0) {
+            // Соседние читаемые регионы склеиваем: иначе элемент на границе
+            // двух PROTECT-регионов (оба читаемые) выпал бы из поиска.
+            if (regions.length > 0 &&
+                compareAddress(regions[regions.length - 1].end, start) === 0) {
+                regions[regions.length - 1].end = end;
+            } else {
+                regions.push({ start: start, end: end });
+            }
+        }
+    }
+
+    return regions;
+}
+
+// Приводит разобранный -r (или его отсутствие) к началу и исключающей
+// границе кандидатов: start <= адрес_кандидата < limitEnd.
+// Для L?N длина — N элементов ширины поиска; для A B — B - A + 1 байт.
+function resolveSearchRange(range, width, pointerSize) {
+    if (!range) {
+        var fullEnd = pointerSize === 8
+            ? host.parseInt64("800000000000", 16)
+            : host.parseInt64("100000000", 16);
+        var zero = host.parseInt64("0", 16);
+
+        return {
+            start: zero,
+            limitEnd: fullEnd,
+            length: addressDelta(fullEnd, zero),
+            whole: true
+        };
+    }
+
+    if (range.count !== undefined) {
+        var length = range.count * width;
+
+        if (!isFinite(length) || length < 0) {
+            throw new Error("invalid range length");
+        }
+
+        return {
+            start: range.start,
+            limitEnd: range.start.add(length),
+            length: length,
+            whole: false
+        };
+    }
+
+    return {
+        start: range.start,
+        limitEnd: range.end.add(1),
+        length: addressDelta(range.end, range.start) + 1,
+        whole: false
+    };
+}
+
+function runS(attrs, flags) {
+    var pointerSize = getPointerSize();
+    var digits = pointerSize * 2;
+    var widthCount = 0;
+
+    if (flags && flags.word) {
+        widthCount++;
+    }
+
+    if (flags && flags.dword) {
+        widthCount++;
+    }
+
+    if (flags && flags.qword) {
+        widthCount++;
+    }
+
+    if (widthCount > 1) {
+        host.diagnostics.debugLog(
+            "error: only one of -w, -d, -q may be specified\n");
+        return;
+    }
+
+    var width = 1;
+
+    if (flags && flags.word) {
+        width = 2;
+    } else if (flags && flags.dword) {
+        width = 4;
+    } else if (flags && flags.qword) {
+        width = 8;
+    }
+
+    var limit = flags && flags.limit !== undefined ? flags.limit : null;
+    var command = flags && flags.command ? flags.command : null;
+    var pattern;
+    var search;
+
+    try {
+        pattern = parseSearchValue(attrs.value, width);
+        search = resolveSearchRange(
+            flags && flags.range ? flags.range : null, width, pointerSize);
+    } catch (error) {
+        host.diagnostics.debugLog("error: ", error.message, "\n");
+        return;
+    }
+
+    if (search.length === 0) {
+        return;
+    }
+
+    var found = 0;
+    var state = { stop: false };
+    var chunkElems = Math.max(1, Math.floor(SEARCH_CHUNK_BYTES / width));
+    var leafElems = Math.max(1, Math.floor(SEARCH_LEAF_BYTES / width));
+
+    function reportHit(address) {
+        var hex = toHexAddress(address, digits);
+
+        if (command) {
+            host.diagnostics.debugLog(hex, " | ");
+            var filler = spaces(digits + 1) + "| ";
+            var printed = executeForNode(command, hex, filler);
+
+            if (printed === 0) {
+                host.diagnostics.debugLog("\n");
+            }
+        } else {
+            host.diagnostics.debugLog(hex, "\n");
+        }
+
+        found++;
+
+        if (limit !== null && found >= limit) {
+            state.stop = true;
+        }
+    }
+
+    // Просматривает прочитанные элементы и вызывает onHit для совпадений.
+    // onHit возвращает true, если пора остановиться.
+    function visitValues(address, values, elems, onHit) {
+        if (width === 8) {
+            for (var i = 0; i < elems; i++) {
+                var lo = heapValue(values[i * 2]) >>> 0;
+                var hi = heapValue(values[i * 2 + 1]) >>> 0;
+
+                if (lo === pattern.low && hi === pattern.high &&
+                    onHit(address.add(i * 8))) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        for (var j = 0; j < elems; j++) {
+            var got = heapValue(values[j]);
+            var matched;
+
+            if (width === 4) {
+                matched = (got >>> 0) === pattern.low;
+            } else if (width === 2) {
+                matched = (got & 0xffff) === pattern.low;
+            } else {
+                matched = (got & 0xff) === pattern.low;
+            }
+
+            if (matched && onHit(address.add(j * width))) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    function readElements(address, elems) {
+        var needed = width === 8 ? elems * 2 : elems;
+        var elemSize = width === 8 ? 4 : width;
+        var values = null;
+
+        try {
+            values = host.memory.readMemoryValues(address, needed, elemSize);
+        } catch (error) {
+            values = null;
+        }
+
+        return values && values.length >= needed ? values : null;
+    }
+
+    // Небольшой явный диапазон читаем напрямую, без !address. Совпадения
+    // сначала копятся в массиве: если чтение где-то не удалось (дырка в
+    // дампе, страница вне дампа), ничего не печатаем и уходим на путь с
+    // картой регионов — так вывод не задваивается и не теряются попадания
+    // в читаемой части невыровненного куска.
+    function tryDirectSearch() {
+        var hits = [];
+        var enough = false;
+
+        function collect(address) {
+            hits.push(address);
+
+            if (limit !== null && hits.length >= limit) {
+                enough = true;
+                return true;
+            }
+
+            return false;
+        }
+
+        var remaining = Math.ceil(search.length / width);
+        var address = search.start;
+
+        while (remaining > 0 && !enough) {
+            var elems = remaining < chunkElems ? remaining : chunkElems;
+            var values = readElements(address, elems);
+
+            if (values === null) {
+                return false;
+            }
+
+            if (visitValues(address, values, elems, collect)) {
+                enough = true;
+            }
+
+            address = address.add(elems * width);
+            remaining -= elems;
+        }
+
+        for (var i = 0; i < hits.length && !state.stop; i++) {
+            reportHit(hits[i]);
+        }
+
+        return true;
+    }
+
+    // Читает блок элементов одним вызовом на пути с картой регионов. Если
+    // чтение всё же не удалось, блок дробится пополам; на листе
+    // фиксированного размера нечитаемый кусок просто пропускается.
+    function scanBlock(address, elems) {
+        if (state.stop || elems <= 0) {
+            return;
+        }
+
+        var values = readElements(address, elems);
+
+        if (values !== null) {
+            visitValues(address, values, elems, function (hit) {
+                reportHit(hit);
+                return state.stop;
+            });
+            return;
+        }
+
+        if (elems <= leafElems) {
+            return;
+        }
+
+        var half = Math.floor(elems / 2);
+
+        scanBlock(address, half);
+
+        if (!state.stop) {
+            scanBlock(address.add(half * width), elems - half);
+        }
+    }
+
+    // Ищет кандидатов в читаемом регионе [regionStart, regionEnd).
+    // Кандидат обязан начинаться внутри диапазона и целиком лежать в
+    // регионе; шаг и выравнивание — от search.start.
+    function scanRegion(regionStart, regionEnd) {
+        if (state.stop || compareAddress(regionEnd, regionStart) <= 0) {
+            return;
+        }
+
+        if (addressDelta(regionEnd, regionStart) < width) {
+            return;
+        }
+
+        var lower = compareAddress(regionStart, search.start) > 0
+            ? regionStart
+            : search.start;
+        var upper = compareAddress(regionEnd, search.limitEnd) < 0
+            ? regionEnd
+            : search.limitEnd;
+
+        if (compareAddress(upper, lower) <= 0) {
+            return;
+        }
+
+        var upperLast = upper.subtract(1);
+        var regionLast = regionEnd.subtract(width);
+        var last = compareAddress(upperLast, regionLast) < 0
+            ? upperLast
+            : regionLast;
+
+        if (compareAddress(last, lower) < 0) {
+            return;
+        }
+
+        var mask = width - 1;
+        var delta = ((search.start.getLowPart() - lower.getLowPart()) & mask) >>> 0;
+        var first = lower.add(delta);
+
+        if (compareAddress(first, last) > 0) {
+            return;
+        }
+
+        var count = Math.floor(addressDelta(last, first) / width) + 1;
+        var remaining = count;
+        var address = first;
+
+        while (remaining > 0 && !state.stop) {
+            var elems = remaining < chunkElems ? remaining : chunkElems;
+
+            scanBlock(address, elems);
+
+            address = address.add(elems * width);
+            remaining -= elems;
+        }
+    }
+
+    // Маленький явный диапазон сначала читаем напрямую, не платя за карту
+    // памяти. Большой диапазон и поиск без -r: один раз берём читаемые
+    // регионы из !address и ищем только в них.
+    if (!search.whole && search.length <= SEARCH_DIRECT_LIMIT &&
+        tryDirectSearch()) {
+        return;
+    }
+
+    var regions;
+
+    try {
+        regions = readReadableRegions();
+    } catch (error) {
+        host.diagnostics.debugLog(
+            "error: cannot enumerate memory: ", error.message, "\n");
+        return;
+    }
+
+    for (var r = 0; r < regions.length && !state.stop; r++) {
+        scanRegion(regions[r].start, regions[r].end);
     }
 }
