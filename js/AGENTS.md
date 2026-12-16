@@ -1001,18 +1001,58 @@ null, `limit` — null, `statistics` — false, `hits`/`matches` — true).
 `virtual` > `entry`), `heapAllocationAt` строит кэш лениво при отсутствии.
 
 `mm -v <address>` выводит информацию от частного к общему: сначала строки
-аллокации из карты хипов, затем строку региона (heap) последней.
-`formatHeapRecord(record, digits)` форматирует одну запись без уровня heap
-(`lfhEntry ...` / `entry ...` / `virtualBlock ...`),
-`formatHeapAllocationLines(record, map, digits)` добавляет для `lfh`
-строку `parent <addr>: ...` (родительская запись `entry` ищется в кэше по
-`record.parent`; если не найдена — `parent <addr>: -`). Поля `entry`/`parent`
-идут в стиле heap: `prev`, `size`, `flags`, `used (...)`, `busy/free`,
-`internal`/`lfhZone`. Проверка принадлежности хипу —
-`isHeapRegionKind(region.kind)` по kind региона из карты памяти (`heap`,
-`heap32`, `heap64`, `pageheap`, `pageheap32`, `pageheap64`); для не-heap
-регионов `getHeapMap` не вызывается и карта хипов не строится. Символ
-`lfhKeySymbolAddress` в `buildHeapMap` сбрасывается, как в `runHeap`.
+дополнительных сведений по виду памяти, затем строку региона последней.
+Диспетчер — `reportMemoryExtra(address, region, map, digits)`; вид
+нормализуется `parseMemoryKindInfo`: `heap32/64`, `stack32/64`, `teb32/64`,
+`peb32/64`, `other32/64`, `pageheap32/64` дают базовый вид и pointerSize
+4/8. Каждый вид — отдельная функция:
+
+- **heap/pageheap/segment_heap** — `reportHeapExtra`:
+  `formatHeapAllocationLines(record, map, digits)` (запись из
+  `heapMapCache`: `formatHeapRecord` + для `lfh` строка
+  `parent <addr>: ...`; parent ищется в кэше по `record.parent`), затем
+  `formatHeapMetadataLine(heap, pointerSize, digits)` — `xorKey`, `lfhKey`,
+  `segments`, `protected` (через `readHeapEncoding`, `readLfhKey`,
+  `collectHeapSegments`, `isProtectedHeap`); для `segment_heap` —
+  `type segment_heap (walk not implemented)`. Кэш хипов строится лениво
+  только здесь (для heap-видов).
+- **stack** — `reportStackExtra`: `parseThreadDetail` разбирает
+  `[~idx; pid.tid]` из `detail`, `findTebRegion` ищет teb-регион с тем же
+  `tid` по `memoryMapCache`, из TEB читаются `StackBase`, `StackLimit`,
+  `DeallocationStack`.
+- **teb** — `reportTebExtra`: `getTebOffsets(pointerSize)` (x64: stackBase
+  0x8, stackLimit 0x10, self 0x30, clientId 0x40, tls 0x58, peb 0x60,
+  lastError 0x68, deallocationStack 0x1478; x86: 0x4/0x8/0x18/0x20/0x2c/
+  0x30/0x34/0xe0c), поля `self`, `peb`, `tls`, `lastError`, границы стека.
+- **peb** — `reportPebExtra`: `getPebOffsets` (x64: beingDebugged 0x2,
+  imageBase 0x10, ldr 0x18, processParameters 0x20, processHeap 0x30,
+  apiSetMap 0x68, numberOfHeaps 0xe8, osMajor 0x118, osMinor 0x11c,
+  osBuild 0x120, imagePathName 0x60, commandLine 0x70; x86:
+  0x2/0x8/0xc/0x10/0x18/0x38/0x88/0xa4/0xa8/0xac/0x38/0x40);
+  `CommandLine`/`ImagePathName` — `UNICODE_STRING` из
+  `ProcessParameters`, читаются `tryReadUnicodeString`.
+- **image** — `reportImageExtra`: `listDebuggerModules` парсит вывод `lm`
+  (адреса/имя), `decodePeInfo` читает DOS/PE-заголовки, таблицу секций,
+  `machine`, `timestamp`, `subsystem`, `entryRva`, ищет секцию по RVA
+  (`headers` для RVA < SizeOfHeaders), права секции — `peSectionProtection`
+  (r/w/x из Characteristics). `detail` из `!address` — `[имя; "путь"]`,
+  это не архитектура; архитектура берётся из machine (x64/x86/arm64).
+- **other** — `reportOtherExtra`: по `detail`:
+  `[User Shared Data]` → `reportKuserExtra` (`KUSER_SHARED_DATA`: 0x30
+  NtSystemRoot, 0x260 build, 0x264 product, 0x26c/0x270 major/minor, 0x2d0
+  suiteMask, 0x2d4 kdDebuggerEnabled, 0x320 tickCountQuad);
+  `[API Set Map]` → `reportApiSetExtra` (`_API_SET_NAMESPACE`: version 0,
+  size 4, flags 8, count 0xc, entryOffset 0x10, hashOffset 0x14,
+  hashFactor 0x18); иначе `reportRawBytesExtra` — 16 байт hex+ASCII.
+- **unknown** — `reportUnknownExtra`: если `heapMapCache` уже есть, ищет
+  аллокацию (карту не строит!) и печатает её цепочку + heap metadata; иначе
+  16 байт hex+ASCII и эвристика (MZ, heap signature).
+- **free**, **clr** — без доп. вывода (CLR не разбирается).
+
+Символ `lfhKeySymbolAddress` в `buildHeapMap` сбрасывается, как в
+`runHeap`. Проверено на v2 x64 и x86-дампе: PEB/TEB/stack/image/other/
+unknown/heap выводятся без ошибок, x86-смещения TEB/PEB и KUSER_SHARED_DATA
+совпали с ожидаемыми.
 
 Проверено на v2-дампе: полный `heap` заполняет кэш 5 куч и 1168 аллокаций
 (339 `entry` + 828 `lfh` + 1 `virtual`, совпадает с `stats:` из `heap -v`);

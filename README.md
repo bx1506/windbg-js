@@ -299,19 +299,35 @@ mm [address] [-v] [-stat]
   Адрес принимается как hex/`0n`, с обратными кавычками, а также как символ
   или выражение WinDbg. Если адрес не принадлежит ни одному региону,
   ничего не печатается.
-- `mm -v <address>` — для одного адреса выводит информацию от частного к
-  общему. Если регион является хипом (`heap`/`pageheap`), печатаются строки
-  из карты хипов, затем строка региона (heap) последней:
-  - для LFH-слота: `lfhEntry ...` → `parent ...` (внутренний блок/зона) →
-    строка heap-региона;
-  - для обычного блока: `entry ...` → строка heap-региона;
-  - для виртуального блока: `virtualBlock ...` → строка heap-региона.
-  Если кэша карты хипов ещё нет, он строится лениво; для не-heap регионов
-  карта хипов не строится и печатается только строка региона. Пример:
+- `mm -v <address>` — для одного адреса выводит структурированную информацию
+  от частного к общему, строкой региона заканчивая вывод:
+  - `heap`/`pageheap`: для LFH — `lfhEntry` → `parent` → `heap <addr>:
+    xorKey ... lfhKey ... segments ...` → регион; для обычного блока —
+    `entry` → `heap ...` → регион; для виртуального — `virtualBlock` →
+    `heap ...` → регион; кэш хипов при отсутствии строится лениво;
+  - `stack`: поток (`~index pid/tid`) и границы стека из TEB (`base`,
+    `limit`, `deallocation`);
+  - `teb`: поток, `self`, `peb`, `tls`, `lastError`, `stackBase`,
+    `stackLimit`, `deallocationStack`;
+  - `peb`: PID, `beingDebugged`, `imageBase`, `ldr`, `processHeap`,
+    `heaps`, `apiSetMap`, версия ОС, `imagePath`/`commandLine` из
+    `ProcessParameters`;
+  - `image`: модуль, база, размер, архитектура, RVA, PE-секция с правами,
+    `machine`/`subsystem`/`timestamp`/`entry`;
+  - `other`: `KUSER_SHARED_DATA` (версия, `NtSystemRoot`, `TickCount`,
+    `SuiteMask`, `KdDebuggerEnabled`), `API_SET_NAMESPACE` (версия, размер,
+    число записей, смещения) или сырые 16 байт с ASCII;
+  - `<unknown>`: сырые 16 байт с ASCII и простой эвристикой (MZ, сигнатура
+    heap); если `heapMapCache` уже построен, ищется аллокация в нём;
+  - `free` и `clr` — только строка региона; `*32`/`*64`-варианты
+    разбираются с соответствующей разрядностью.
+
+Пример для LFH:
 
 ```text
 lfhEntry 000001f0a19065d0: index   0 size    40 used    30 (10) busy
 parent 000001f0a1906580: prev  1cb0 size   810 flags 09 used   800 (10) busy internal
+heap 000001f0a1900000: xorKey c0111e5cf406 lfhKey bd828d715829d335 segments 2
  1f0a1900000  1f0a1924000        24000       heap MEM_PRIVATE MEM_COMMIT PAGE_READWRITE [ID: 0; Handle: 000001f0a1900000; Type: Segment] yes
 ```
 - `mm -v` — напечатать все регионы по одному в строке. `mm -v` и
