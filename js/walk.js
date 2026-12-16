@@ -16,6 +16,21 @@
 //   dx @$scriptContents.cmd("s -w 5a4d -r 00007ff6`ce070000 L?1")
 //   dx @$scriptContents.cmd("s -d fedcba00 -n 5")
 //   dx @$scriptContents.cmd("s -q 1122334455667788 -r 01526000 01526010")
+//   dx @$scriptContents.cmd("mm")
+//   dx @$scriptContents.cmd("mm 0x0000011e26c12000")
+//   dx @$scriptContents.cmd("mm -v")
+//
+// Команда mm: карта памяти с глобальным кэшем на скрипт.
+//   Без параметров — перестроить карту по !address и напечатать число
+//        регионов. mm <address> и mm -v используют кэш (если его ещё нет,
+//        карта строится один раз).
+//   mm <address> — одна строка региона, содержащего адрес;
+//   mm -v — все регионы по одной строке:
+//        base end size kind type state protect detail readable
+//        (end исключающий; kind — heap/stack/image/... маленькими буквами,
+//        detail — хвост Usage в скобках или "-", readable — yes/no).
+//   Другие команды могут брать регион по адресу из кэша через
+//   memoryRegionAt(address); s берёт из кэша читаемые диапазоны.
 //
 // Команда s: поиск одного значения в памяти.
 //   -w/-d/-q — искать слово (2 байта), dword (4) или qword (8); без флага —
@@ -116,6 +131,16 @@ var commandTable = {
             { name: 'value', required: true }
         ],
         run: runS
+    },
+    mm: {
+        usage: 'mm [address] [-v]',
+        flags: {
+            '-v': 'verbose'
+        },
+        attrs: [
+            { name: 'address', parse: parseRangeAddress, required: false }
+        ],
+        run: runMemoryMap
     }
 };
 
@@ -4699,11 +4724,56 @@ function addressDelta(later, earlier) {
     return high * 0x100000000 + low;
 }
 
-// Читаемые регионы из !address: только MEM_COMMIT и без PAGE_NOACCESS /
-// PAGE_GUARD. Один вызов на команду; прогресс "Building memory map" и
-// заголовки просто не подходят под формат строк региона и пропускаются.
-function readReadableRegions() {
+// ---------------------------------------------------------------------------
+// Карта памяти: глобальный кэш на скрипт, команда mm.
+//
+// Один раз выполняется !address; все регионы (MEM_FREE, MEM_RESERVE,
+// MEM_COMMIT) сохраняются в memoryMapCache. Команда mm без параметров
+// перестраивает кэш, mm <address> и mm -v используют готовую карту (или
+// строят её при первом обращении). Другие команды могут брать регион по
+// адресу через memoryRegionAt(address) — это двоичный поиск по кэшу.
+//
+// Поля региона:
+//   base, end   — Int64, end исключающий (EndAddress+1 из !address);
+//   size        — Number, end - base;
+//   type        — MEM_PRIVATE/MEM_MAPPED/MEM_IMAGE или "" у MEM_FREE;
+//   state       — MEM_FREE/MEM_RESERVE/MEM_COMMIT;
+//   protect     — строка PAGE_* (может быть пустой);
+//   kind        — признак принадлежности из Usage маленькими буквами:
+//                 heap, stack, image, other, free, <unknown> и т.п.;
+//   detail      — хвост Usage в скобках (ID кучи, номер потока, путь модуля);
+//   readable    — state == MEM_COMMIT без PAGE_NOACCESS/PAGE_GUARD.
+// ---------------------------------------------------------------------------
+
+var memoryMapCache = null;
+
+// Ширина колонки kind (выравнивание пробелами слева). Возможные значения
+// Usage, которые выдаёт !address (таблица строк в ext.dll):
+// image, peb32, peb64, teb32, teb64, stack32, stack64, heap, heap32, heap64,
+// pageheap, pageheap32, pageheap64, clr, other, other32, other64, free,
+// <unknown>. Самая широкая строка — pageheap32/pageheap64 (10 символов).
+var MEMORY_MAP_KIND_WIDTH = 10;
+
+// Правое выравнивание строки пробелами слева.
+function padLeftText(text, width) {
+    var value = String(text);
+
+    while (value.length < width) {
+        value = " " + value;
+    }
+
+    return value;
+}
+
+// Строит карту по выводу !address. Ошибки чтения/формата строк просто
+// пропускаются: заголовки, разделители и "Building memory map" не похожи
+// на строку региона. Возвращает { regions, readable }:
+// regions — все регионы по возрастанию base;
+// readable — склеенные соседние читаемые диапазоны { start, end } для s.
+function buildMemoryMap() {
     var regions = [];
+    var addressWidth = 1;
+    var sizeWidth = 1;
     var output = host.namespace.Debugger.Utility.Control
         .ExecuteCommand("!address");
 
@@ -4745,40 +4815,218 @@ function readReadableRegions() {
             }
         }
 
-        if (stateIndex < 0 || state !== "MEM_COMMIT") {
+        if (stateIndex < 0) {
             continue;
         }
 
-        var protect = "";
+        var type = tokens.slice(3, stateIndex).join(" ");
+        var protectTokens = [];
+        var j = stateIndex + 1;
 
-        for (var j = stateIndex + 1; j < tokens.length; j++) {
+        for (; j < tokens.length; j++) {
             if (/^PAGE_/i.test(tokens[j]) || tokens[j] === "|") {
-                protect += " " + tokens[j];
+                protectTokens.push(tokens[j]);
             } else {
                 break;
             }
         }
 
-        if (/PAGE_NOACCESS/i.test(protect) || /PAGE_GUARD/i.test(protect)) {
+        var protect = protectTokens.join(" ");
+        var usage = tokens.slice(j).join(" ");
+        var kind = "";
+        var detail = "";
+
+        if (usage) {
+            var bracket = usage.indexOf("[");
+
+            if (bracket >= 0) {
+                kind = usage.substring(0, bracket).trim().toLowerCase();
+                detail = usage.substring(bracket).trim();
+            } else {
+                kind = usage.toLowerCase();
+            }
+        }
+
+        var base = host.parseInt64(baseText, 16);
+        var end = host.parseInt64(endText, 16);
+
+        if (compareAddress(end, base) <= 0) {
             continue;
         }
 
-        var start = host.parseInt64(baseText, 16);
-        var end = host.parseInt64(endText, 16);
+        // Ширина колонки адресов: максимум значащих hex-цифр base/end.
+        // Считаем сразу при разборе, чтобы не проходить по regions на выводе.
+        var baseLength = base.toString(16).length;
+        var endLength = end.toString(16).length;
 
-        if (compareAddress(end, start) > 0) {
-            // Соседние читаемые регионы склеиваем: иначе элемент на границе
-            // двух PROTECT-регионов (оба читаемые) выпал бы из поиска.
-            if (regions.length > 0 &&
-                compareAddress(regions[regions.length - 1].end, start) === 0) {
-                regions[regions.length - 1].end = end;
-            } else {
-                regions.push({ start: start, end: end });
-            }
+        if (baseLength > addressWidth) {
+            addressWidth = baseLength;
+        }
+
+        if (endLength > addressWidth) {
+            addressWidth = endLength;
+        }
+
+        // Ширина колонки size: самое широкое hex-значение размера в карте.
+        var regionSize = addressDelta(end, base);
+        var sizeLength = regionSize.toString(16).length;
+
+        if (sizeLength > sizeWidth) {
+            sizeWidth = sizeLength;
+        }
+
+        regions.push({
+            base: base,
+            end: end,
+            size: regionSize,
+            type: type,
+            state: state,
+            protect: protect,
+            kind: kind,
+            detail: detail,
+            readable: state === "MEM_COMMIT" &&
+                      !/PAGE_NOACCESS/i.test(protect) &&
+                      !/PAGE_GUARD/i.test(protect)
+        });
+    }
+
+    regions.sort(function (left, right) {
+        return compareAddress(left.base, right.base);
+    });
+
+    var readable = [];
+
+    for (var r = 0; r < regions.length; r++) {
+        if (!regions[r].readable) {
+            continue;
+        }
+
+        // Соседние читаемые регионы склеиваем: иначе элемент на границе
+        // двух PROTECT-регионов (оба читаемые) выпал бы из поиска.
+        if (readable.length > 0 &&
+            compareAddress(readable[readable.length - 1].end,
+                           regions[r].base) === 0) {
+            readable[readable.length - 1].end = regions[r].end;
+        } else {
+            readable.push({ start: regions[r].base, end: regions[r].end });
         }
     }
 
-    return regions;
+    return {
+        regions: regions,
+        readable: readable,
+        addressWidth: addressWidth,
+        sizeWidth: sizeWidth
+    };
+}
+
+// Возвращает кэш карты памяти; force === true перестраивает его.
+// При ошибке построения старый кэш не затирается.
+function getMemoryMap(force) {
+    if (!force && memoryMapCache !== null) {
+        return memoryMapCache;
+    }
+
+    var map = buildMemoryMap();
+    memoryMapCache = map;
+    return map;
+}
+
+// Регион, содержащий адрес, по готовой карте (двоичный поиск).
+function findMemoryRegion(map, address) {
+    var regions = map.regions;
+    var low = 0;
+    var high = regions.length - 1;
+
+    while (low <= high) {
+        var mid = (low + high) >> 1;
+        var region = regions[mid];
+
+        if (compareAddress(address, region.base) < 0) {
+            high = mid - 1;
+        } else if (compareAddress(address, region.end) >= 0) {
+            low = mid + 1;
+        } else {
+            return region;
+        }
+    }
+
+    return null;
+}
+
+// Готовый API для других команд: регион по адресу из кэша; если кэша ещё
+// нет — карта строится один раз. Возвращает объект региона или null.
+function memoryRegionAt(address) {
+    return findMemoryRegion(getMemoryMap(false), address);
+}
+
+// Одна строка региона для mm -v и mm <address>:
+// base end size kind type state protect detail readable.
+// base/end, size и kind выровнены пробелами слева; size — hex без 0x
+// (ширина sizeWidth — самое широкое значение в карте), kind — маленькими
+// буквами, readable — yes/no.
+function formatMemoryRegion(region, addressWidth, sizeWidth) {
+    var kind = (region.kind || "-").toLowerCase();
+
+    return padLeftText(region.base.toString(16).toLowerCase(), addressWidth) + " " +
+           padLeftText(region.end.toString(16).toLowerCase(), addressWidth) + " " +
+           padLeftText(region.size.toString(16), sizeWidth) + " " +
+           padLeftText(kind, MEMORY_MAP_KIND_WIDTH) + " " +
+           (region.type || "-") + " " +
+           region.state + " " +
+           (region.protect || "-") + " " +
+           (region.detail || "-") + " " +
+           (region.readable ? "yes" : "no");
+}
+
+// Читаемые диапазоны для команды s — из того же глобального кэша.
+function readReadableRegions() {
+    return getMemoryMap(false).readable;
+}
+
+// Команда mm: карта памяти.
+//   mm            — перестроить кэш и напечатать число регионов;
+//   mm <address>  — регион, которому принадлежит адрес (из кэша);
+//   mm -v         — все регионы по одной строке (из кэша).
+function runMemoryMap(attrs, flags) {
+    var verbose = !!(flags && flags.verbose);
+    var hasAddress = attrs.address !== undefined;
+    var map;
+
+    try {
+        // Без параметров команда явно перестраивает карту. -v и <address>
+        // работают с кэшем; при его отсутствии карта строится один раз.
+        map = getMemoryMap(!hasAddress && !verbose);
+    } catch (error) {
+        host.diagnostics.debugLog(
+            "error: cannot build memory map: ", error.message, "\n");
+        return;
+    }
+
+    if (hasAddress) {
+        var region = findMemoryRegion(map, attrs.address);
+
+        if (region !== null) {
+            host.diagnostics.debugLog(
+                formatMemoryRegion(
+                    region, map.addressWidth, map.sizeWidth), "\n");
+        }
+
+        return;
+    }
+
+    if (verbose) {
+        for (var i = 0; i < map.regions.length; i++) {
+            host.diagnostics.debugLog(
+                formatMemoryRegion(
+                    map.regions[i], map.addressWidth, map.sizeWidth), "\n");
+        }
+
+        return;
+    }
+
+    host.diagnostics.debugLog(
+        "regions: ", formatCount(map.regions.length), "\n");
 }
 
 // Приводит разобранный -r (или его отсутствие) к началу и исключающей
