@@ -42,6 +42,9 @@
 //        включительно, а L?count задаёт число элементов ширины поиска;
 //        без -r поиск идёт по всей пользовательской памяти процесса;
 //   -n count — максимум найденных адресов (поиск останавливается на лимите);
+//   -vv — после найденного адреса печатать kind региона из кэша карты памяти
+//        (heap/stack/image/...); переопределяет -v; с -c kind остаётся после
+//        адреса перед " | ";
 //   -c command — выполнить команду WinDbg для каждого найденного адреса,
 //        %x заменяется на hex-адрес; команда идёт последней.
 //
@@ -121,13 +124,15 @@ var commandTable = {
         run: runHeap
     },
     s: {
-        usage: 's [-w|-d|-q] <value> [-r start end | -r start L?count] [-n count] [-c command]',
+        usage: 's [-w|-d|-q] <value> [-r start end | -r start L?count] [-n count] [-v|-vv] [-c command]',
         flags: {
             '-w': 'word',
             '-d': 'dword',
             '-q': 'qword',
             '-r': { name: 'range', parse: parseRange, optional: true },
-            '-n': { name: 'limit', parse: parseLimit }
+            '-n': { name: 'limit', parse: parseLimit },
+            '-v': 'verbose',
+            '-vv': 'verboseKind'
         },
         attrs: [
             { name: 'value', required: true }
@@ -5261,6 +5266,8 @@ function runS(attrs, flags) {
 
     var limit = flags && flags.limit !== undefined ? flags.limit : null;
     var command = flags && flags.command ? flags.command : null;
+    // -vv переопределяет -v: kind печатается, даже если заданы оба флага.
+    var showKind = !!(flags && flags.verboseKind);
     var pattern;
     var search;
 
@@ -5281,20 +5288,61 @@ function runS(attrs, flags) {
     var state = { stop: false };
     var chunkElems = Math.max(1, Math.floor(SEARCH_CHUNK_BYTES / width));
     var leafElems = Math.max(1, Math.floor(SEARCH_LEAF_BYTES / width));
+    var kindMapLoaded = false;
+    var kindMap = null;
+
+    // kind региона для -vv: кэш карты памяти строится лениво, только при
+    // первой находке; ошибка построения карты не ломает поиск (kind "-").
+    function regionKind(address) {
+        if (!kindMapLoaded) {
+            kindMapLoaded = true;
+
+            try {
+                kindMap = getMemoryMap(false);
+            } catch (error) {
+                kindMap = null;
+            }
+        }
+
+        if (kindMap === null) {
+            return "-";
+        }
+
+        var region = findMemoryRegion(kindMap, address);
+
+        if (region === null || !region.kind) {
+            return "-";
+        }
+
+        return region.kind.toLowerCase();
+    }
 
     function reportHit(address) {
         var hex = toHexAddress(address, digits);
+        var column = hex;
+
+        if (showKind) {
+            var kind = regionKind(address);
+
+            // Без -c выравнивать нечего: печатаем kind сразу после адреса.
+            // С -c колонка kind фиксированной ширины (как в mm -v), иначе
+            // при разных kind (heap/stack/<unknown>/...) "|" и продолжения
+            // команды разъезжались бы.
+            column += " " + (command
+                ? padLeftText(kind, MEMORY_MAP_KIND_WIDTH)
+                : kind);
+        }
 
         if (command) {
-            host.diagnostics.debugLog(hex, " | ");
-            var filler = spaces(digits + 1) + "| ";
+            host.diagnostics.debugLog(column, " | ");
+            var filler = spaces(column.length + 1) + "| ";
             var printed = executeForNode(command, hex, filler);
 
             if (printed === 0) {
                 host.diagnostics.debugLog("\n");
             }
         } else {
-            host.diagnostics.debugLog(hex, "\n");
+            host.diagnostics.debugLog(column, "\n");
         }
 
         found++;
