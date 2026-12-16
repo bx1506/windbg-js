@@ -603,6 +603,11 @@ function tryEvaluateAddress(expression) {
 }
 
 function getPebAddress() {
+    if (dumpInfoCache && dumpInfoCache.peb &&
+        dumpInfoCache.peb.peb !== null) {
+        return dumpInfoCache.peb.peb;
+    }
+
     return evaluateAddress("@$peb");
 }
 
@@ -614,6 +619,23 @@ var osVersionCache = null;
 
 function getOsVersion() {
     if (osVersionCache !== null) {
+        return osVersionCache;
+    }
+
+    if (dumpInfoCache && dumpInfoCache.env === null &&
+        dumpInfoCache.availability !== false) {
+        queryDumpInfo("info");
+    }
+
+    if (dumpInfoCache && dumpInfoCache.env &&
+        dumpInfoCache.env.osMajor !== null &&
+        dumpInfoCache.env.osMajor !== undefined &&
+        dumpInfoCache.env.osMinor !== null &&
+        dumpInfoCache.env.osMinor !== undefined) {
+        osVersionCache = {
+            major: dumpInfoCache.env.osMajor,
+            minor: dumpInfoCache.env.osMinor
+        };
         return osVersionCache;
     }
 
@@ -5336,6 +5358,951 @@ function addressDelta(later, earlier) {
 }
 
 // ---------------------------------------------------------------------------
+// Интеграция с расширением dumpinfo.dll.
+//
+// Расширение — основной источник карты памяти, модулей, PEB/TEB/потоков.
+// Если команда !dumpinfo недоступна, скрипт пытается загрузить dumpinfo.dll
+// относительно самого скрипта (..\ext\<arch>\dumpinfo.dll). Архитектура
+// дебагера определяется перебором кандидатов: сначала архитектура цели из
+// host.currentSession.Attributes.Machine, затем остальные (x64-отладчик может
+// открывать x86-дамп, поэтому одной архитектуры цели недостаточно). Если
+// загрузить/вызвать расширение не удалось, все потребители откатываются на
+// прежние механизмы (!address, lm, чтение памяти).
+// ---------------------------------------------------------------------------
+
+var dumpInfoCache = {
+    availability: null,     // null — ещё не проверяли, true/false — результат
+    loadAttempted: false,
+    loadedPath: null,
+    env: null,
+    cap: null,
+    proc: null,
+    peb: null,
+    heaps: null,
+    param: null,
+    threads: null,
+    modules: null
+};
+
+function dumpInfoDecodeString(hex) {
+    if (hex === undefined || hex === null || hex === "-") {
+        return null;
+    }
+
+    var out = "";
+
+    for (var i = 0; i + 3 < hex.length; i += 4) {
+        out += String.fromCharCode(parseInt(hex.substr(i, 4), 16));
+    }
+
+    return out;
+}
+
+function dumpInfoHexNumber(text) {
+    if (text === undefined || text === null || text === "-" ||
+        !/^[0-9a-f]+$/i.test(text)) {
+        return null;
+    }
+
+    return parseInt(text, 16);
+}
+
+function dumpInfoHexAddress(text) {
+    if (text === undefined || text === null || text === "-" ||
+        !/^[0-9a-f]+$/i.test(text)) {
+        return null;
+    }
+
+    try {
+        return host.parseInt64(text, 16);
+    } catch (error) {
+        return null;
+    }
+}
+
+function dumpInfoTargetArchName() {
+    try {
+        var m = host.currentSession &&
+                host.currentSession.Attributes &&
+                host.currentSession.Attributes.Machine;
+
+        if (m) {
+            var name = String(m.FullName || m.AbbrevName || "").toLowerCase();
+
+            if (name.indexOf("arm64") >= 0 || name.indexOf("aarch64") >= 0) {
+                return "arm64";
+            }
+
+            if (name === "x64" || name.indexOf("amd64") >= 0 ||
+                name.indexOf("x86_64") >= 0) {
+                return "x64";
+            }
+
+            if (name === "x86" || name.indexOf("i386") >= 0 ||
+                name.indexOf("i686") >= 0) {
+                return "x86";
+            }
+
+            if (m.PointerSize === 8) {
+                return "x64";
+            }
+
+            if (m.PointerSize === 4) {
+                return "x86";
+            }
+        }
+    } catch (error) {
+        // ниже — значение по умолчанию
+    }
+
+    return "x64";
+}
+
+function dumpInfoParentDir(path) {
+    var text = String(path || "");
+    var pos = Math.max(text.lastIndexOf("\\"), text.lastIndexOf("/"));
+    return pos > 0 ? text.substring(0, pos) : "";
+}
+
+function findCurrentScriptPath() {
+    try {
+        var output = host.namespace.Debugger.Utility.Control
+            .ExecuteCommand(".scriptlist");
+        var fallback = null;
+
+        for (var line of output) {
+            var match = /JavaScript script from ['"]([^'"]+)['"]/i
+                .exec(String(line));
+
+            if (!match) {
+                continue;
+            }
+
+            if (/[\\\/]walk\.js$/i.test(match[1])) {
+                return match[1];
+            }
+
+            if (fallback === null) {
+                fallback = match[1];
+            }
+        }
+
+        return fallback;
+    } catch (error) {
+        return null;
+    }
+}
+
+function parseDumpInfoCommand(sections) {
+    var output;
+
+    try {
+        output = host.namespace.Debugger.Utility.Control
+            .ExecuteCommand("!dumpinfo " + sections);
+    } catch (error) {
+        return null;
+    }
+
+    var bundle = {
+        env: null,
+        cap: null,
+        proc: null,
+        peb: null,
+        heaps: null,
+        param: null,
+        threads: null,
+        modules: null,
+        mapMeta: null,
+        regions: null,
+        saved: null
+    };
+    var headerSeen = false;
+    var endSeen = false;
+    var errorSeen = false;
+
+    for (var line of output) {
+        var text = String(line).replace(/\r$/, "");
+
+        if (!text || text.charAt(0) !== "#") {
+            continue;
+        }
+
+        var p = text.split("\t");
+        var tag = p[0];
+        var f = function (i) {
+            return i < p.length ? p[i] : "";
+        };
+
+        if (tag === "#DUMPINFO") {
+            if (f(1) === "1") {
+                headerSeen = true;
+            }
+        } else if (tag === "#ERROR") {
+            errorSeen = true;
+        } else if (tag === "#END") {
+            endSeen = true;
+        } else if (tag === "#CAP") {
+            bundle.cap = {
+                streamMask: f(1),
+                meminfo: f(2) === "1",
+                mem64: f(3) === "1",
+                memlist: f(4) === "1",
+                threads: f(5) === "1",
+                modules: f(8) === "1",
+                fileRva: f(17) === "1",
+                pebOk: f(18) === "1",
+                system: f(19) === "1"
+            };
+        } else if (tag === "#ENV") {
+            bundle.env = {
+                debuggeeClass: dumpInfoHexNumber(f(1)),
+                processorMachine: dumpInfoHexNumber(f(3)),
+                ptrSize: dumpInfoHexNumber(f(4)),
+                pageSize: dumpInfoHexNumber(f(5)),
+                isUserMode: f(6) === "1",
+                is64: f(7) === "1",
+                osMajor: dumpInfoHexNumber(f(8)),
+                osMinor: dumpInfoHexNumber(f(9)),
+                osBuild: dumpInfoHexNumber(f(10))
+            };
+        } else if (tag === "#PROC") {
+            bundle.proc = {
+                pid: f(1) === "-" ? null : f(1).toLowerCase(),
+                peb: dumpInfoHexAddress(f(2)),
+                handle: dumpInfoHexAddress(f(3)),
+                exeName: dumpInfoDecodeString(f(4))
+            };
+        } else if (tag === "#PEB") {
+            bundle.peb = {
+                peb: dumpInfoHexAddress(f(1)),
+                imageBase: dumpInfoHexAddress(f(2)),
+                ldr: dumpInfoHexAddress(f(3)),
+                processParameters: dumpInfoHexAddress(f(4)),
+                processHeap: dumpInfoHexAddress(f(5)),
+                apiSetMap: dumpInfoHexAddress(f(6)),
+                beingDebugged: f(7) === "-" ? null : (f(7) === "1"),
+                ntGlobalFlag: dumpInfoHexNumber(f(8)),
+                osMajor: dumpInfoHexNumber(f(9)),
+                osMinor: dumpInfoHexNumber(f(10)),
+                osBuild: dumpInfoHexNumber(f(11)),
+                numberOfHeaps: dumpInfoHexNumber(f(12)),
+                processHeaps: dumpInfoHexAddress(f(13))
+            };
+        } else if (tag === "#HEAP") {
+            if (bundle.heaps === null) {
+                bundle.heaps = [];
+            }
+
+            bundle.heaps.push({
+                index: dumpInfoHexNumber(f(1)),
+                handle: dumpInfoHexAddress(f(2)),
+                isDefault: f(3) === "1"
+            });
+        } else if (tag === "#PARAM") {
+            bundle.param = {
+                imagePath: dumpInfoDecodeString(f(7)),
+                commandLine: dumpInfoDecodeString(f(8)),
+                currentDir: dumpInfoDecodeString(f(9)),
+                envCount: dumpInfoHexNumber(f(14))
+            };
+        } else if (tag === "#THREAD") {
+            if (bundle.threads === null) {
+                bundle.threads = [];
+            }
+
+            bundle.threads.push({
+                tid: f(1) === "-" ? null : f(1).toLowerCase(),
+                dbgId: f(2) === "-" ? null : f(2).toLowerCase(),
+                teb: dumpInfoHexAddress(f(6)),
+                peb: dumpInfoHexAddress(f(7)),
+                clientPid: f(8) === "-" ? null : f(8).toLowerCase(),
+                clientTid: f(9) === "-" ? null : f(9).toLowerCase(),
+                stackStart: dumpInfoHexAddress(f(10)),
+                stackSize: dumpInfoHexNumber(f(11)),
+                stackBase: dumpInfoHexAddress(f(12)),
+                stackLimit: dumpInfoHexAddress(f(13)),
+                deallocStack: dumpInfoHexAddress(f(14)),
+                lastError: dumpInfoHexNumber(f(15)),
+                tls: dumpInfoHexAddress(f(16))
+            });
+        } else if (tag === "#MOD") {
+            if (bundle.modules === null) {
+                bundle.modules = [];
+            }
+
+            bundle.modules.push({
+                base: dumpInfoHexAddress(f(1)),
+                end: dumpInfoHexAddress(f(2)),
+                size: dumpInfoHexNumber(f(3)),
+                imagePath: dumpInfoDecodeString(f(6)),
+                moduleName: dumpInfoDecodeString(f(7)),
+                source: f(8)
+            });
+        } else if (tag === "#MAPMETA") {
+            bundle.mapMeta = {
+                mode: f(1),
+                regionsSource: f(2),
+                savedSource: f(3),
+                regionCount: dumpInfoHexNumber(f(4)),
+                savedCount: dumpInfoHexNumber(f(5)),
+                metaFlags: dumpInfoHexNumber(f(9))
+            };
+        } else if (tag === "#REGION") {
+            if (bundle.regions === null) {
+                bundle.regions = [];
+            }
+
+            bundle.regions.push({
+                base: dumpInfoHexAddress(f(1)),
+                end: dumpInfoHexAddress(f(2)),
+                size: dumpInfoHexNumber(f(3)),
+                state: dumpInfoHexNumber(f(4)),
+                protect: dumpInfoHexNumber(f(5)),
+                type: dumpInfoHexNumber(f(6)),
+                allocBase: dumpInfoHexAddress(f(7)),
+                allocProtect: dumpInfoHexNumber(f(8)),
+                flags: dumpInfoHexNumber(f(9))
+            });
+        } else if (tag === "#SAVED") {
+            if (bundle.saved === null) {
+                bundle.saved = [];
+            }
+
+            bundle.saved.push({
+                start: dumpInfoHexAddress(f(1)),
+                end: dumpInfoHexAddress(f(2)),
+                size: dumpInfoHexNumber(f(3))
+            });
+        }
+    }
+
+    return (headerSeen && endSeen && !errorSeen) ? bundle : null;
+}
+
+function mergeDumpInfoCache(bundle) {
+    if (bundle.env !== null) {
+        dumpInfoCache.env = bundle.env;
+    }
+
+    if (bundle.cap !== null) {
+        dumpInfoCache.cap = bundle.cap;
+    }
+
+    if (bundle.proc !== null) {
+        dumpInfoCache.proc = bundle.proc;
+    }
+
+    if (bundle.peb !== null) {
+        dumpInfoCache.peb = bundle.peb;
+    }
+
+    if (bundle.heaps !== null) {
+        dumpInfoCache.heaps = bundle.heaps;
+    }
+
+    if (bundle.param !== null) {
+        dumpInfoCache.param = bundle.param;
+    }
+
+    if (bundle.threads !== null) {
+        dumpInfoCache.threads = bundle.threads;
+    }
+
+    if (bundle.modules !== null) {
+        dumpInfoCache.modules = bundle.modules;
+    }
+}
+
+function tryLoadDumpInfo() {
+    if (dumpInfoCache.loadAttempted) {
+        return false;
+    }
+
+    dumpInfoCache.loadAttempted = true;
+
+    var scriptPath = findCurrentScriptPath();
+
+    if (!scriptPath) {
+        return false;
+    }
+
+    var scriptDir = dumpInfoParentDir(scriptPath);
+    var rootDir = dumpInfoParentDir(scriptDir);
+
+    if (!rootDir) {
+        return false;
+    }
+
+    var hint = dumpInfoTargetArchName();
+    var arches = [];
+
+    function addArch(name) {
+        for (var i = 0; i < arches.length; i++) {
+            if (arches[i] === name) {
+                return;
+            }
+        }
+
+        arches.push(name);
+    }
+
+    addArch(hint);
+    addArch("x64");
+    addArch("x86");
+    addArch("arm64");
+
+    for (var a = 0; a < arches.length; a++) {
+        // В кавычках WinDbg трактует '\' как escape-символ, поэтому в
+        // команду .load путь передаётся с прямыми слешами.
+        var dll = (rootDir + "\\ext\\" + arches[a] + "\\dumpinfo.dll")
+            .replace(/\\/g, "/");
+
+        try {
+            var output = host.namespace.Debugger.Utility.Control
+                .ExecuteCommand('.load "' + dll + '"');
+
+            for (var line of output) {
+                // .load может вернуть сообщение об ошибке загрузки — его
+                // проверяет следующий вызов !dumpinfo info.
+            }
+        } catch (error) {
+            // пробуем следующую архитектуру
+        }
+
+        if (parseDumpInfoCommand("info") !== null) {
+            dumpInfoCache.loadedPath = dll;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+function queryDumpInfo(sections) {
+    if (dumpInfoCache.availability === false &&
+        dumpInfoCache.loadAttempted) {
+        return null;
+    }
+
+    var bundle = parseDumpInfoCommand(sections);
+
+    if (bundle === null && !dumpInfoCache.loadAttempted) {
+        if (tryLoadDumpInfo()) {
+            bundle = parseDumpInfoCommand(sections);
+        } else {
+            dumpInfoCache.availability = false;
+        }
+    }
+
+    if (bundle === null) {
+        dumpInfoCache.availability = false;
+        return null;
+    }
+
+    dumpInfoCache.availability = true;
+    mergeDumpInfoCache(bundle);
+    return bundle;
+}
+
+function dumpInfoStateName(value) {
+    if (value === null || value === undefined) {
+        return "-";
+    }
+
+    if (value === 0x1000) {
+        return "MEM_COMMIT";
+    }
+
+    if (value === 0x2000) {
+        return "MEM_RESERVE";
+    }
+
+    if (value === 0x10000) {
+        return "MEM_FREE";
+    }
+
+    return "-";
+}
+
+function dumpInfoTypeName(value) {
+    if (value === null || value === undefined) {
+        return "";
+    }
+
+    if (value === 0x20000) {
+        return "MEM_PRIVATE";
+    }
+
+    if (value === 0x40000) {
+        return "MEM_MAPPED";
+    }
+
+    if (value === 0x1000000) {
+        return "MEM_IMAGE";
+    }
+
+    return "";
+}
+
+function dumpInfoProtectName(value) {
+    if (value === null || value === undefined) {
+        return "";
+    }
+
+    var base = value & 0xff;
+    var names = [];
+
+    if (base === 0x01) {
+        names.push("PAGE_NOACCESS");
+    } else if (base === 0x02) {
+        names.push("PAGE_READONLY");
+    } else if (base === 0x04) {
+        names.push("PAGE_READWRITE");
+    } else if (base === 0x08) {
+        names.push("PAGE_WRITECOPY");
+    } else if (base === 0x10) {
+        names.push("PAGE_EXECUTE");
+    } else if (base === 0x20) {
+        names.push("PAGE_EXECUTE_READ");
+    } else if (base === 0x40) {
+        names.push("PAGE_EXECUTE_READWRITE");
+    } else if (base === 0x80) {
+        names.push("PAGE_EXECUTE_WRITECOPY");
+    }
+
+    if (value & 0x100) {
+        names.push("PAGE_GUARD");
+    }
+
+    if (value & 0x200) {
+        names.push("PAGE_NOCACHE");
+    }
+
+    if (value & 0x400) {
+        names.push("PAGE_WRITECOMBINE");
+    }
+
+    return names.join(" | ");
+}
+
+function dumpInfoDefaultRegionKind(region) {
+    if (region.state === "MEM_FREE") {
+        return "free";
+    }
+
+    return "unknown";
+}
+
+function dumpInfoSplitRegions(regions, anchors) {
+    var out = [];
+
+    for (var r = 0; r < regions.length; r++) {
+        var region = regions[r];
+        var overlapping = [];
+
+        for (var a = 0; a < anchors.length; a++) {
+            var anchor = anchors[a];
+
+            if (compareAddress(anchor.end, region.base) <= 0 ||
+                compareAddress(anchor.start, region.end) >= 0) {
+                continue;
+            }
+
+            overlapping.push(anchor);
+        }
+
+        if (overlapping.length === 0) {
+            region.kind = dumpInfoDefaultRegionKind(region);
+            region.detail = "";
+            out.push(region);
+            continue;
+        }
+
+        var points = [region.base, region.end];
+
+        for (var o = 0; o < overlapping.length; o++) {
+            var an = overlapping[o];
+
+            if (compareAddress(an.start, region.base) > 0 &&
+                compareAddress(an.start, region.end) < 0) {
+                points.push(an.start);
+            }
+
+            if (compareAddress(an.end, region.base) > 0 &&
+                compareAddress(an.end, region.end) < 0) {
+                points.push(an.end);
+            }
+        }
+
+        points.sort(function (left, right) {
+            return compareAddress(left, right);
+        });
+
+        var unique = [];
+
+        for (var pi = 0; pi < points.length; pi++) {
+            if (unique.length === 0 ||
+                compareAddress(unique[unique.length - 1], points[pi]) !== 0) {
+                unique.push(points[pi]);
+            }
+        }
+
+        for (var ui = 0; ui + 1 < unique.length; ui++) {
+            var begin = unique[ui];
+            var finish = unique[ui + 1];
+
+            if (compareAddress(finish, begin) <= 0) {
+                continue;
+            }
+
+            var best = null;
+
+            for (var ai = 0; ai < overlapping.length; ai++) {
+                var candidate = overlapping[ai];
+
+                if (compareAddress(candidate.start, begin) <= 0 &&
+                    compareAddress(candidate.end, finish) >= 0) {
+                    if (best === null ||
+                        candidate.priority > best.priority) {
+                        best = candidate;
+                    }
+                }
+            }
+
+            var piece = {
+                base: begin,
+                end: finish,
+                size: addressDelta(finish, begin),
+                type: region.type,
+                state: region.state,
+                protect: region.protect,
+                kind: best !== null
+                    ? best.kind
+                    : dumpInfoDefaultRegionKind(region),
+                detail: best !== null ? best.detail : "",
+                readable: region.readable
+            };
+
+            out.push(piece);
+        }
+    }
+
+    return out;
+}
+
+// Строит карту памяти по !dumpinfo map (+ якоря modules/threads/process для
+// kind/detail). Возвращает null, если dumpinfo недоступен или не дал
+// регионов — тогда вызывающий использует старый путь через !address.
+function buildMemoryMapFromDumpInfo() {
+    var bundle = queryDumpInfo("map,modules,threads,process,info");
+
+    if (bundle === null || bundle.regions === null ||
+        bundle.regions.length === 0) {
+        return null;
+    }
+
+    var env = bundle.env || dumpInfoCache.env || {};
+    var pageSize = env.pageSize || 0x1000;
+    var pointerSize = env.ptrSize || getPointerSize();
+    var proc = bundle.proc || dumpInfoCache.proc || {};
+    var pebRec = bundle.peb || dumpInfoCache.peb || null;
+    var threads = bundle.threads || dumpInfoCache.threads || [];
+    var modules = bundle.modules || dumpInfoCache.modules || [];
+    var heaps = bundle.heaps || dumpInfoCache.heaps || [];
+
+    var regions = [];
+
+    for (var i = 0; i < bundle.regions.length; i++) {
+        var rr = bundle.regions[i];
+
+        if (rr.base === null || rr.end === null ||
+            compareAddress(rr.end, rr.base) <= 0) {
+            continue;
+        }
+
+        var state = dumpInfoStateName(rr.state);
+        var type = dumpInfoTypeName(rr.type);
+        var protect = dumpInfoProtectName(rr.protect);
+        var flags = rr.flags === null ? 0 : rr.flags;
+
+        regions.push({
+            base: rr.base,
+            end: rr.end,
+            size: addressDelta(rr.end, rr.base),
+            type: type,
+            state: state,
+            protect: protect,
+            kind: "",
+            detail: "",
+            readable: (flags & 4) !== 0
+        });
+    }
+
+    if (regions.length === 0) {
+        return null;
+    }
+
+    regions.sort(function (left, right) {
+        return compareAddress(left.base, right.base);
+    });
+
+    var anchors = [];
+
+    function addAnchor(start, end, priority, kind, detail) {
+        if (start === null || end === null ||
+            compareAddress(end, start) <= 0) {
+            return;
+        }
+
+        anchors.push({
+            start: start,
+            end: end,
+            priority: priority,
+            kind: kind,
+            detail: detail
+        });
+    }
+
+    // Модули -> image.
+    for (var mi = 0; mi < modules.length; mi++) {
+        var mod = modules[mi];
+
+        if (mod.base === null || mod.end === null) {
+            continue;
+        }
+
+        var modName = mod.moduleName;
+
+        if (!modName && mod.imagePath) {
+            modName = mod.imagePath.split(/[\\\/]/).pop();
+        }
+
+        var modPath = mod.imagePath || "";
+        addAnchor(mod.base, mod.end, 60, "image",
+                  "[" + (modName || "?") + "; \"" + modPath + "\"]");
+    }
+
+    // PEB.
+    if (pebRec !== null && pebRec.peb !== null) {
+        var pidText = proc.pid ||
+            (threads.length > 0 && threads[0].clientPid) || "0";
+        addAnchor(pebRec.peb, pebRec.peb.add(pageSize), 100, "peb",
+                  "[" + pidText + "]");
+    }
+
+    // TEB и стеки потоков.
+    var tebSize = pointerSize === 8 ? 0x2000 : 0x1000;
+
+    for (var ti = 0; ti < threads.length; ti++) {
+        var th = threads[ti];
+
+        if (th.teb === null && th.stackBase === null) {
+            continue;
+        }
+
+        var tidText = th.clientTid || th.tid || "0";
+        var tpidText = th.clientPid || proc.pid || "0";
+        var indexText = th.dbgId !== null
+            ? String(parseInt(th.dbgId, 16))
+            : String(ti);
+        var thDetail = "[~" + indexText + "; " +
+                       tpidText.toLowerCase() + "." +
+                       tidText.toLowerCase() + "]";
+
+        if (th.teb !== null) {
+            addAnchor(th.teb, th.teb.add(tebSize), 90, "teb", thDetail);
+        }
+
+        var stackLow = th.deallocStack || th.stackLimit;
+
+        if (stackLow !== null && th.stackBase !== null &&
+            compareAddress(th.stackBase, stackLow) > 0) {
+            addAnchor(stackLow, th.stackBase, 80, "stack", thDetail);
+        }
+    }
+
+    // User Shared Data.
+    var usdAddr = host.parseInt64("7ffe0000", 16);
+    addAnchor(usdAddr, usdAddr.add(0x1000), 70, "other",
+              "[User Shared Data]");
+
+    // API Set Map: помечаем от apiSetMap до конца региона, как !address.
+    if (pebRec !== null && pebRec.apiSetMap !== null) {
+        for (var ri = 0; ri < regions.length; ri++) {
+            var apiRegion = regions[ri];
+
+            if (compareAddress(pebRec.apiSetMap, apiRegion.base) >= 0 &&
+                compareAddress(pebRec.apiSetMap, apiRegion.end) < 0) {
+                addAnchor(pebRec.apiSetMap, apiRegion.end, 70, "other",
+                          "[API Set Map]");
+                break;
+            }
+        }
+    }
+
+    // Кучи из PEB.ProcessHeaps: регион с handle кучи считаем heap.
+    var heapList = heaps;
+
+    if ((!heapList || heapList.length === 0) &&
+        pebRec !== null && pebRec.processHeap !== null) {
+        heapList = [{ index: 0, handle: pebRec.processHeap }];
+    }
+
+    if (heapList) {
+        for (var hi = 0; hi < heapList.length; hi++) {
+            var heap = heapList[hi];
+
+            if (!heap || heap.handle === null) {
+                continue;
+            }
+
+            for (var hr = 0; hr < regions.length; hr++) {
+                var hRegion = regions[hr];
+
+                if (compareAddress(heap.handle, hRegion.base) < 0 ||
+                    compareAddress(heap.handle, hRegion.end) >= 0) {
+                    continue;
+                }
+
+                var heapIndex = heap.index !== null ? heap.index : hi;
+                var handleText = toHexAddress(heap.handle,
+                                              pointerSize * 2);
+                addAnchor(hRegion.base, hRegion.end, 50, "heap",
+                          "[ID: " + heapIndex + "; Handle: " + handleText +
+                          "; Type: Segment]");
+                break;
+            }
+        }
+    }
+
+    var classified = dumpInfoSplitRegions(regions, anchors);
+    classified.sort(function (left, right) {
+        return compareAddress(left.base, right.base);
+    });
+
+    var addressWidth = 1;
+    var sizeWidth = 1;
+    var readable = [];
+
+    for (var c = 0; c < classified.length; c++) {
+        var item = classified[c];
+        var baseLen = item.base.toString(16).length;
+        var endLen = item.end.toString(16).length;
+        var sizeLen = item.size.toString(16).length;
+
+        if (baseLen > addressWidth) {
+            addressWidth = baseLen;
+        }
+
+        if (endLen > addressWidth) {
+            addressWidth = endLen;
+        }
+
+        if (sizeLen > sizeWidth) {
+            sizeWidth = sizeLen;
+        }
+
+        if (!item.readable) {
+            continue;
+        }
+
+        if (readable.length > 0 &&
+            compareAddress(readable[readable.length - 1].end,
+                           item.base) === 0) {
+            readable[readable.length - 1].end = item.end;
+        } else {
+            readable.push({ start: item.base, end: item.end });
+        }
+    }
+
+    applyHeapMapToRegions(classified);
+
+    return {
+        regions: classified,
+        readable: readable,
+        addressWidth: addressWidth,
+        sizeWidth: sizeWidth
+    };
+}
+
+// Модули из dumpinfo в формате listDebuggerModules; null — если dumpinfo
+// недоступен или список пуст (тогда используется lm).
+function listDumpInfoModules() {
+    var modules = dumpInfoCache.modules;
+
+    if (modules === null) {
+        var bundle = queryDumpInfo("modules");
+        modules = bundle !== null ? bundle.modules : null;
+    }
+
+    if (!modules || modules.length === 0) {
+        return null;
+    }
+
+    var result = [];
+
+    for (var i = 0; i < modules.length; i++) {
+        var mod = modules[i];
+
+        if (mod.base === null || mod.end === null) {
+            continue;
+        }
+
+        var name = mod.moduleName;
+
+        if (!name && mod.imagePath) {
+            name = mod.imagePath.split(/[\\\/]/).pop();
+        }
+
+        result.push({
+            base: mod.base,
+            end: mod.end,
+            name: name || "?"
+        });
+    }
+
+    return result.length > 0 ? result : null;
+}
+
+function findDumpInfoThreadByTeb(address) {
+    var threads = dumpInfoCache.threads;
+
+    if (!threads) {
+        return null;
+    }
+
+    for (var i = 0; i < threads.length; i++) {
+        if (threads[i].teb !== null &&
+            compareAddress(threads[i].teb, address) === 0) {
+            return threads[i];
+        }
+    }
+
+    return null;
+}
+
+function findDumpInfoThreadByTid(tid) {
+    var threads = dumpInfoCache.threads;
+
+    if (!threads || !tid) {
+        return null;
+    }
+
+    var wanted = String(tid).toLowerCase();
+
+    for (var i = 0; i < threads.length; i++) {
+        var t = threads[i];
+
+        if ((t.clientTid && t.clientTid.toLowerCase() === wanted) ||
+            (t.tid && t.tid.toLowerCase() === wanted)) {
+            return t;
+        }
+    }
+
+    return null;
+}
+
+// ---------------------------------------------------------------------------
 // Карта памяти: глобальный кэш на скрипт, команда mm.
 //
 // Один раз выполняется !address; все регионы (MEM_FREE, MEM_RESERVE,
@@ -5381,7 +6348,7 @@ function padLeftText(text, width) {
 // на строку региона. Возвращает { regions, readable }:
 // regions — все регионы по возрастанию base;
 // readable — склеенные соседние читаемые диапазоны { start, end } для s.
-function buildMemoryMap() {
+function buildMemoryMapFromAddress() {
     var regions = [];
     var addressWidth = 1;
     var sizeWidth = 1;
@@ -5532,6 +6499,17 @@ function buildMemoryMap() {
         addressWidth: addressWidth,
         sizeWidth: sizeWidth
     };
+}
+
+// Основной путь — dumpinfo.dll; при его отсутствии/ошибке — старый !address.
+function buildMemoryMap() {
+    var viaDumpInfo = buildMemoryMapFromDumpInfo();
+
+    if (viaDumpInfo !== null) {
+        return viaDumpInfo;
+    }
+
+    return buildMemoryMapFromAddress();
 }
 
 // Возвращает кэш карты памяти; force === true перестраивает его.
@@ -6076,25 +7054,39 @@ function getPebOffsets(pointerSize) {
 function reportTebExtra(address, region, pointerSize, digits) {
     var off = getTebOffsets(pointerSize);
     var thread = parseThreadDetail(region.detail);
+    var rec = findDumpInfoThreadByTeb(address);
     var self = tryReadPointerWidth(address.add(off.self), pointerSize);
-    var peb = tryReadPointerWidth(address.add(off.peb), pointerSize);
-    var tls = tryReadPointerWidth(address.add(off.tls), pointerSize);
+    var peb = rec !== null && rec.peb !== null
+        ? rec.peb
+        : tryReadPointerWidth(address.add(off.peb), pointerSize);
+    var tls = rec !== null && rec.tls !== null
+        ? rec.tls
+        : tryReadPointerWidth(address.add(off.tls), pointerSize);
     var pid = tryReadPointerWidth(address.add(off.clientId), pointerSize);
     var tid = tryReadPointerWidth(
         address.add(off.clientId + pointerSize), pointerSize);
-    var lastError = tryReadUint32(address.add(off.lastError));
-    var stackBase = tryReadPointerWidth(
-        address.add(off.stackBase), pointerSize);
-    var stackLimit = tryReadPointerWidth(
-        address.add(off.stackLimit), pointerSize);
-    var deallocation = tryReadPointerWidth(
-        address.add(off.deallocationStack), pointerSize);
+    var lastError = rec !== null && rec.lastError !== null
+        ? rec.lastError
+        : tryReadUint32(address.add(off.lastError));
+    var stackBase = rec !== null && rec.stackBase !== null
+        ? rec.stackBase
+        : tryReadPointerWidth(address.add(off.stackBase), pointerSize);
+    var stackLimit = rec !== null && rec.stackLimit !== null
+        ? rec.stackLimit
+        : tryReadPointerWidth(address.add(off.stackLimit), pointerSize);
+    var deallocation = rec !== null && rec.deallocStack !== null
+        ? rec.deallocStack
+        : tryReadPointerWidth(address.add(off.deallocationStack),
+                              pointerSize);
 
     var threadText = formatThreadFromDetail(thread);
 
     if (thread === null && pid !== null && tid !== null) {
         threadText = "pid 0x" + ((pid.getLowPart() >>> 0).toString(16)) +
                      " tid 0x" + ((tid.getLowPart() >>> 0).toString(16));
+    } else if (thread === null && rec !== null &&
+               rec.clientPid && rec.clientTid) {
+        threadText = "pid 0x" + rec.clientPid + " tid 0x" + rec.clientTid;
     }
 
     host.diagnostics.debugLog(
@@ -6135,26 +7127,51 @@ function findTebRegion(map, thread) {
 
 function reportStackExtra(address, region, map, pointerSize, digits) {
     var thread = parseThreadDetail(region.detail);
+    var rec = thread !== null ? findDumpInfoThreadByTid(thread.tid) : null;
+    var tebAddress = rec !== null && rec.teb !== null ? rec.teb : null;
+    var stackBase = rec !== null && rec.stackBase !== null
+        ? rec.stackBase
+        : null;
+    var stackLimit = rec !== null && rec.stackLimit !== null
+        ? rec.stackLimit
+        : null;
+    var deallocation = rec !== null && rec.deallocStack !== null
+        ? rec.deallocStack
+        : null;
 
     host.diagnostics.debugLog(
         "stack " + toHexAddress(address, digits) + ": " +
         formatThreadFromDetail(thread), "\n");
 
-    var tebRegion = findTebRegion(map, thread);
+    var tebInfo = { pointerSize: pointerSize };
 
-    if (tebRegion === null) {
-        return;
+    if (tebAddress === null) {
+        var tebRegion = findTebRegion(map, thread);
+
+        if (tebRegion === null) {
+            return;
+        }
+
+        tebInfo = parseMemoryKindInfo(tebRegion.kind);
+        tebAddress = tebRegion.base;
     }
 
-    var tebInfo = parseMemoryKindInfo(tebRegion.kind);
     var off = getTebOffsets(tebInfo.pointerSize);
-    var tebAddress = tebRegion.base;
-    var stackBase = tryReadPointerWidth(
-        tebAddress.add(off.stackBase), tebInfo.pointerSize);
-    var stackLimit = tryReadPointerWidth(
-        tebAddress.add(off.stackLimit), tebInfo.pointerSize);
-    var deallocation = tryReadPointerWidth(
-        tebAddress.add(off.deallocationStack), tebInfo.pointerSize);
+
+    if (stackBase === null) {
+        stackBase = tryReadPointerWidth(
+            tebAddress.add(off.stackBase), tebInfo.pointerSize);
+    }
+
+    if (stackLimit === null) {
+        stackLimit = tryReadPointerWidth(
+            tebAddress.add(off.stackLimit), tebInfo.pointerSize);
+    }
+
+    if (deallocation === null) {
+        deallocation = tryReadPointerWidth(
+            tebAddress.add(off.deallocationStack), tebInfo.pointerSize);
+    }
 
     host.diagnostics.debugLog(
         " stack: teb " + toHexAddress(tebAddress, digits) +
@@ -6167,6 +7184,60 @@ function reportPebExtra(address, region, pointerSize, digits) {
     var off = getPebOffsets(pointerSize);
     var detailMatch = /\[\s*([0-9a-f]+)\s*\]/i.exec(region.detail || "");
     var piText = detailMatch ? "0x" + detailMatch[1].toLowerCase() : "-";
+    var pebRec = dumpInfoCache.peb;
+    var useDumpInfo = pebRec !== null && pebRec.peb !== null &&
+        compareAddress(pebRec.peb, address) === 0;
+
+    if (useDumpInfo) {
+        if (piText === "-" && dumpInfoCache.proc &&
+            dumpInfoCache.proc.pid) {
+            piText = "0x" + dumpInfoCache.proc.pid.toLowerCase();
+        }
+
+        var dB = pebRec.beingDebugged;
+        var iB = pebRec.imageBase;
+        var ldrD = pebRec.ldr;
+        var paramsD = pebRec.processParameters;
+        var heapD = pebRec.processHeap;
+        var apiD = pebRec.apiSetMap;
+        var heapsD = pebRec.numberOfHeaps;
+        var majorD = pebRec.osMajor;
+        var minorD = pebRec.osMinor;
+        var buildD = pebRec.osBuild;
+
+        host.diagnostics.debugLog(
+            "peb " + toHexAddress(address, digits) + ": pid " + piText +
+            " beingDebugged " +
+            (dB === null ? "-" : (dB ? 1 : 0)), "\n");
+        host.diagnostics.debugLog(
+            " peb: imageBase " + formatPointerOrDash(iB, digits) +
+            " ldr " + formatPointerOrDash(ldrD, digits) +
+            " processHeap " + formatPointerOrDash(heapD, digits) +
+            " heaps " + formatHexNumber(heapsD) +
+            " apiSetMap " + formatPointerOrDash(apiD, digits), "\n");
+
+        var versionD = (majorD === null || minorD === null || buildD === null)
+            ? "-"
+            : majorD + "." + minorD + "." + buildD;
+
+        host.diagnostics.debugLog(" os: " + versionD, "\n");
+
+        var paramRec = dumpInfoCache.param;
+
+        if (paramsD !== null && paramRec !== null) {
+            var imagePathD = paramRec.imagePath;
+            var commandLineD = paramRec.commandLine;
+
+            if (imagePathD !== null || commandLineD !== null) {
+                host.diagnostics.debugLog(
+                    " params: imagePath " + formatQuotedString(imagePathD) +
+                    " commandLine " + formatQuotedString(commandLineD), "\n");
+            }
+        }
+
+        return;
+    }
+
     var beingDebugged = tryReadUint8(address.add(off.beingDebugged));
     var imageBase = tryReadPointerWidth(
         address.add(off.imageBase), pointerSize);
@@ -6213,6 +7284,12 @@ function reportPebExtra(address, region, pointerSize, digits) {
 }
 
 function listDebuggerModules() {
+    var fromDumpInfo = listDumpInfoModules();
+
+    if (fromDumpInfo !== null) {
+        return fromDumpInfo;
+    }
+
     var modules = [];
     var output = host.namespace.Debugger.Utility.Control
         .ExecuteCommand("lm");

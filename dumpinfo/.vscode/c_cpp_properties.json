@@ -1,0 +1,56 @@
+{
+  "version": 4,
+  "configurations": [
+    {
+      "name": "Win32 (x64)",
+      "includePath": [
+        "${workspaceFolder}/src",
+        "C:/programs/buildTools/VC/Tools/MSVC/14.44.35207/include",
+        "C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/ucrt",
+        "C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/shared",
+        "C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/um",
+        "C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/winrt"
+      ],
+      "defines": ["UNICODE", "_UNICODE"],
+      "windowsSdkVersion": "10.0.26100.0",
+      "compilerPath": "C:/programs/buildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64/cl.exe",
+      "cStandard": "c17",
+      "cppStandard": "c++14",
+      "intelliSenseMode": "windows-msvc-x64"
+    },
+    {
+      "name": "Win32 (x86)",
+      "includePath": [
+        "${workspaceFolder}/src",
+        "C:/programs/buildTools/VC/Tools/MSVC/14.44.35207/include",
+        "C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/ucrt",
+        "C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/shared",
+        "C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/um",
+        "C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/winrt"
+      ],
+      "defines": ["UNICODE", "_UNICODE"],
+      "windowsSdkVersion": "10.0.26100.0",
+      "compilerPath": "C:/programs/buildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x86/cl.exe",
+      "cStandard": "c17",
+      "cppStandard": "c++14",
+      "intelliSenseMode": "windows-msvc-x86"
+    },
+    {
+      "name": "ARM64",
+      "includePath": [
+        "${workspaceFolder}/src",
+        "C:/programs/buildTools/VC/Tools/MSVC/14.16.27023/include",
+        "C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/ucrt",
+        "C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/shared",
+        "C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/um",
+        "C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/winrt"
+      ],
+      "defines": ["UNICODE", "_UNICODE", "_M_ARM64"],
+      "windowsSdkVersion": "10.0.26100.0",
+      "compilerPath": "C:/programs/buildTools/VC/Tools/MSVC/14.16.27023/bin/HostX64/arm64/cl.exe",
+      "cStandard": "c17",
+      "cppStandard": "c++14",
+      "intelliSenseMode": "windows-msvc-arm64"
+    }
+  ]
+}

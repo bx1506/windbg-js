@@ -40,6 +40,18 @@ Release-сборки используют статический CRT (`/MT`): `d
   Windows SDK 10.0.26100 в `dumpinfo.cpp` есть shim для ARM64-интринсиков, а при
   линковке используется ARM64 `libucrt.lib` из SDK 10.0.10240.0.
 
+## VS Code
+
+В `dumpinfo/.vscode/` лежит конфигурация для открытия папки `dumpinfo` в VS Code:
+
+- `tasks.json` — сборка/пересборка/очистка через MSBuild для `x64`, `x86` (`Win32`) и
+  `ARM64` в `Debug`/`Release`; задача по умолчанию — `build (Release x64)`
+  (`Ctrl+Shift+B`). Используется `C:\programs\buildTools\MSBuild\Current\Bin\MSBuild.exe`.
+- `c_cpp_properties.json` — IntelliSense для x64/x86/ARM64 (MSVC и Windows SDK 10.0.26100.0).
+- `extensions.json` — рекомендация `ms-vscode.cpptools`.
+
+Сборка из задачи MSBuild также копирует DLL в `ext\<arch>\dumpinfo.dll` (PostBuildEvent).
+
 ## Загрузка и команды
 
 ```text

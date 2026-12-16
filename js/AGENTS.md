@@ -1084,6 +1084,53 @@ unknown/heap выводятся без ошибок, x86-смещения TEB/PE
 `mm -v <не-heap>` не создаёт кэш; `mm -v <heap>` без предварительного
 `heap` строит кэш лениво и печатает строку аллокации.
 
+## walk.js: интеграция dumpinfo.dll
+
+- Основной источник карты памяти, модулей и якорей — расширение
+  `ext\<arch>\dumpinfo.dll` (команда `!dumpinfo`, протокол и поля —
+  `docs/dumpinfo.md`). Старые механизмы (`!address`, `lm`, чтение PEB/TEB
+  через `host.memory`) остаются fallback-путями.
+- `queryDumpInfo(sections)` выполняет `!dumpinfo <sections>` и разбирает
+  строки `#...` в `dumpInfoCache`. Успех — есть `#DUMPINFO` версии 1 и `#END`
+  и нет `#ERROR`; иначе возвращается `null`.
+- Если команда недоступна и загрузка ещё не пробовалась,
+  `tryLoadDumpInfo()` ищет путь скрипта через `.scriptlist`
+  (`JavaScript script from '...'`), берёт корень репозитория как родителя
+  каталога `js` и пробует `ext\<arch>\dumpinfo.dll`. Порядок архитектур:
+  сначала `host.currentSession.Attributes.Machine` (архитектура цели), затем
+  `x64`, `x86`, `arm64` — x64-отладчик может открывать x86-дамп, поэтому
+  архитектура цели не всегда совпадает с архитектурой дебагера. Путь в
+  `.load "..."` передаётся с прямыми слешами: в кавычках WinDbg трактует
+  `\` как escape-символ. После каждой попытки проверяется `!dumpinfo info`.
+  Если все попытки неудачны — `dumpInfoCache.availability = false`,
+  повторно `.load` не вызывается.
+- `buildMemoryMapFromDumpInfo()` запрашивает
+  `map,modules,threads,process,info` и преобразует `#REGION` в регионы
+  (`state`/`protect`/`type` из hex-кодов, `readable` из флага 4). `kind` и
+  `detail` собираются по якорям: `#MOD` → `image`,
+  `#PEB`/`#PEB.apiSetMap` → `peb`/`[API Set Map]`,
+  `#THREAD` → `teb` и `stack` (`[~dbg_id; pid.tid]`), `User Shared Data`,
+  `#HEAP` → `heap` (`[ID: ...; Handle: ...; Type: Segment]`). Регионы
+  дробятся по границам якорей (например, один регион с PEB и TEB на
+  несколько строк). В конце вызывается `applyHeapMapToRegions` — при
+  наличии `heapMapCache` unknown-регионы хипов уточняются как `heap`.
+  Модули/потоки/PEB из этого же вызова кэшируются в `dumpInfoCache`.
+- `buildMemoryMap()` сначала вызывает `buildMemoryMapFromDumpInfo()`; если
+  тот вернул `null` (dumpinfo отсутствует/ошибка/нет регионов) — старый
+  `buildMemoryMapFromAddress()` через `!address`.
+- `listDebuggerModules()` сначала использует `dumpInfoCache.modules`
+  (или запрашивает `!dumpinfo modules`), и только при отсутствии данных —
+  старый разбор `lm`.
+- `reportPebExtra`, `reportTebExtra`, `reportStackExtra` берут поля из
+  `dumpInfoCache.peb`/`param`/`threads`, если запись есть и адрес совпал;
+  иначе читают память по старым смещениям. `getOsVersion()` при наличии
+  dumpinfo использует `#ENV` (`osMajor`/`osMinor`), `getPebAddress()` —
+  `#PEB.peb`. При отсутствии dumpinfo всё работает по-старому.
+- Проверка: в cdb без предварительного `.load` скрипт сам загружает
+  `ext/x64/dumpinfo.dll` на x64-дампе и `ext/x64/dumpinfo.dll` на x86-дампе
+  под x64-cdb (пробуя x86 и получая ошибку загрузки), а при отсутствии
+  каталога `ext` рядом со скриптом откатывается на `!address`/`lm`.
+
 ## walk.js: команда mm и кэш карты памяти
 
 ```text
@@ -1093,7 +1140,9 @@ mm [address] [-v] [-stat] [-flt kind[,kind]] [-f]
 - Имя `mm` в WinDbg не занято: `.help mm` не находит команд (`m` — это
   Move Memory; голый `mm` в консоли разбирается как `m` с аргументом и даёт
   ошибку, но наша команда вызывается через `dx cmd("mm ...")`). Алиаса нет.
-- `buildMemoryMap()` один раз выполняет `!address` и сохраняет все регионы
+- `buildMemoryMap()` один раз строит карту (основной путь — `!dumpinfo map`
+  через `buildMemoryMapFromDumpInfo()`, fallback — `!address` через
+  `buildMemoryMapFromAddress()`) и сохраняет все регионы
   (включая `MEM_FREE`/`MEM_RESERVE`) в глобальный `memoryMapCache`:
   `{ regions, readable, addressWidth, sizeWidth }`. Поля региона: `base`, `end` (Int64, end
   исключающий = `EndAddress+1`), `size` (Number, `end - base`), `type`
