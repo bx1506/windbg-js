@@ -1130,6 +1130,20 @@ unknown/heap выводятся без ошибок, x86-смещения TEB/PE
   `ext/x64/dumpinfo.dll` на x64-дампе и `ext/x64/dumpinfo.dll` на x86-дампе
   под x64-cdb (пробуя x86 и получая ошибку загрузки), а при отсутствии
   каталога `ext` рядом со скриптом откатывается на `!address`/`lm`.
+- Скриптовая команда `dumpinfo [sections] [-v]` (`runScriptDumpInfo`)
+  повторяет параметры `!dumpinfo`. Сырые записи берутся через
+  `queryDumpInfoRaw()` (`executeDumpInfoRaw()` пропускает `#DUMPINFO`/`#END`,
+  при `#ERROR` возвращает `null`). Описание полей — `DI_SCHEMA`/`DI_PREFIX`;
+  без `-v` `printDumpInfoNormal()` печатает по одной строке на запись
+  (повторяющиеся записи из `DI_NORMAL_TABLES` выравниваются по колонкам),
+  с `-v` `printDumpInfoVerbose()` печатает многострочные блоки `[tag]` со
+  всеми полями. Типы полей в `DI_SCHEMA`: `A`/`H`/`HX` — hex, `C` — dec
+  (количества, версии/билды), `SZ` — байтовый размер с MB/GB (hex в `-v`),
+  `PG` — число страниц dec + объём с учётом `page_size` из `#ENV`,
+  `RF`/`MF` — маски флагов (hex, в `-v` плюс расшифровка), `P` — protect
+  (hex, в `-v` плюс имена `PAGE_*`), `ST`/`TY` — имена state/type, `S` —
+  строки UTF-16LE, `B` — `yes`/`no`. Секции проверяются
+  `parseDumpInfoSectionsArg`.
 
 ## walk.js: команда mm и кэш карты памяти
 

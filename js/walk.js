@@ -20,6 +20,9 @@
 //   dx @$scriptContents.cmd("mm 0x0000011e26c12000")
 //   dx @$scriptContents.cmd("mm -v 0x0000011e26c12000")
 //   dx @$scriptContents.cmd("mm -v")
+//   dx @$scriptContents.cmd("dumpinfo")
+//   dx @$scriptContents.cmd("dumpinfo map,threads")
+//   dx @$scriptContents.cmd("dumpinfo process -v")
 //
 // Команда mm: карта памяти с глобальным кэшем на скрипт.
 //   Без параметров — перестроить карту по !address и напечатать число
@@ -174,6 +177,16 @@ var commandTable = {
             { name: 'address', parse: parseRangeAddress, required: false }
         ],
         run: runMemoryMap
+    },
+    dumpinfo: {
+        usage: 'dumpinfo [sections] [-v]',
+        flags: {
+            '-v': 'verbose'
+        },
+        attrs: [
+            { name: 'sections', required: false }
+        ],
+        run: runScriptDumpInfo
     }
 };
 
@@ -6300,6 +6313,998 @@ function findDumpInfoThreadByTid(tid) {
     }
 
     return null;
+}
+
+// ---------------------------------------------------------------------------
+// Команда dumpinfo: человекочитаемый вывод данных расширения dumpinfo.dll.
+// Секции и флаги те же, что у !dumpinfo; -v включает подробный многострочный
+// вывод. Без -v каждая запись печатается одной строкой, повторяющиеся записи
+// выравниваются по колонкам.
+// ---------------------------------------------------------------------------
+
+function executeDumpInfoRaw(sections) {
+    var output;
+
+    try {
+        output = host.namespace.Debugger.Utility.Control
+            .ExecuteCommand("!dumpinfo " + sections);
+    } catch (error) {
+        return null;
+    }
+
+    var records = [];
+    var headerSeen = false;
+    var endSeen = false;
+    var errorSeen = false;
+
+    for (var line of output) {
+        var text = String(line).replace(/\r$/, "");
+
+        if (!text || text.charAt(0) !== "#") {
+            continue;
+        }
+
+        var parts = text.split("\t");
+        var tag = parts[0].substring(1);
+
+        if (tag === "DUMPINFO") {
+            if (parts[1] === "1") {
+                headerSeen = true;
+            }
+        } else if (tag === "END") {
+            endSeen = true;
+        } else if (tag === "ERROR") {
+            errorSeen = true;
+        } else {
+            records.push({ tag: tag, fields: parts.slice(1) });
+        }
+    }
+
+    return (headerSeen && endSeen && !errorSeen) ? records : null;
+}
+
+function queryDumpInfoRaw(sections) {
+    if (dumpInfoCache.availability === false &&
+        dumpInfoCache.loadAttempted) {
+        return null;
+    }
+
+    var records = executeDumpInfoRaw(sections);
+
+    if (records === null && !dumpInfoCache.loadAttempted) {
+        if (tryLoadDumpInfo()) {
+            records = executeDumpInfoRaw(sections);
+        } else {
+            dumpInfoCache.availability = false;
+        }
+    }
+
+    if (records === null) {
+        dumpInfoCache.availability = false;
+        return null;
+    }
+
+    dumpInfoCache.availability = true;
+    return records;
+}
+
+function diSchema(spec) {
+    var tokens = String(spec).trim().split(/\s+/);
+    var out = [];
+
+    for (var i = 0; i < tokens.length; i++) {
+        var parts = tokens[i].split(":");
+        out.push({
+            name: parts[0],
+            type: parts.length > 1 ? parts[1] : "H"
+        });
+    }
+
+    return out;
+}
+
+var diPageSize = 0x1000;
+
+var DI_SCHEMA = {
+    CAP: diSchema(
+        "stream_mask:H meminfo:B mem64:B memlist:B threads:B " +
+        "thread_info:B thread_names:B modules:B unloaded:B misc:B " +
+        "sysmem:B vm_counters:B exception:B handles:B comment:B " +
+        "func_tables:B file_rva:B peb_ok:B system:B"),
+    ENV: diSchema(
+        "debuggee_class:H debuggee_qual:H processor_machine:H " +
+        "ptr_size:C page_size:H is_user_mode:B is_64:B " +
+        "os_major:C os_minor:C os_build:C"),
+    SYS: diSchema(
+        "arch:H level:H revision:H cpu_count:C product_type:C " +
+        "major:C minor:C build:C platform_id:C csd_hex:S " +
+        "suite_mask:H cpu_info_hex:HX"),
+    MISC: diSchema(
+        "size:C flags:H pid:H create_time:H user_time:H kernel_time:H " +
+        "max_mhz:C current_mhz:C mhz_limit:C max_idle_state:C " +
+        "current_idle_state:C integrity_level:H execute_flags:H " +
+        "protected_process:H timezone_id:H tz_bias:H tz_std_name_hex:S " +
+        "tz_day_name_hex:S build_string_hex:S dbg_build_string_hex:S " +
+        "process_cookie:H"),
+    SYSMEM: diSchema("revision:C flags:H size:C"),
+    SYSMEM_BASIC: diSchema(
+        "timer_resolution:H page_size:H physical_pages:C " +
+        "lowest_phys_page:C highest_phys_page:C allocation_granularity:H " +
+        "min_user_addr:A max_user_addr:A active_affinity:H " +
+        "processor_count:C"),
+    SYSMEM_FILECACHE: diSchema(
+        "current_size:SZ peak_size:SZ page_fault_count:C min_working_set:SZ " +
+        "max_working_set:SZ current_size_transition_pages:C " +
+        "peak_size_transition_pages:C transition_repurpose_count:C flags:H"),
+    SYSMEM_BASICPERF: diSchema(
+        "available_pages:PG committed_pages:PG commit_limit:PG " +
+        "peak_commitment:PG"),
+    SYSMEM_PERF: diSchema(
+        "idle_process_time io_read_transfer_count io_write_transfer_count " +
+        "io_other_transfer_count io_read_operation_count " +
+        "io_write_operation_count io_other_operation_count available_pages " +
+        "committed_pages commit_limit peak_commitment page_fault_count " +
+        "copy_on_write_count transition_count cache_transition_count " +
+        "demand_zero_count page_read_count page_read_io_count " +
+        "cache_read_count cache_io_count dirty_pages_write_count " +
+        "dirty_write_io_count mapped_pages_write_count " +
+        "mapped_write_io_count paged_pool_pages nonpaged_pool_pages " +
+        "paged_pool_allocs paged_pool_frees nonpaged_pool_allocs " +
+        "nonpaged_pool_frees free_system_ptes resident_system_code_page " +
+        "total_system_driver_pages total_system_code_pages " +
+        "nonpaged_pool_lookaside_hits paged_pool_lookaside_hits " +
+        "available_paged_pool_pages resident_system_cache_page " +
+        "resident_paged_pool_page resident_system_driver_page " +
+        "cc_fast_read_no_wait cc_fast_read_wait cc_fast_read_resource_miss " +
+        "cc_fast_read_not_possible cc_fast_mdl_read_no_wait " +
+        "cc_fast_mdl_read_wait cc_fast_mdl_read_resource_miss " +
+        "cc_fast_mdl_read_not_possible cc_map_data_no_wait cc_map_data_wait " +
+        "cc_map_data_no_wait_miss cc_map_data_wait_miss " +
+        "cc_pin_mapped_data_count cc_pin_read_no_wait cc_pin_read_wait " +
+        "cc_pin_read_no_wait_miss cc_pin_read_wait_miss cc_copy_read_no_wait " +
+        "cc_copy_read_wait cc_copy_read_no_wait_miss cc_copy_read_wait_miss " +
+        "cc_mdl_read_no_wait cc_mdl_read_wait cc_mdl_read_no_wait_miss " +
+        "cc_mdl_read_wait_miss cc_read_ahead_ios cc_lazy_write_ios " +
+        "cc_lazy_write_pages cc_data_flushes cc_data_pages context_switches " +
+        "first_level_tb_fills second_level_tb_fills system_calls " +
+        "cc_total_dirty_pages cc_dirty_page_threshold " +
+        "resident_available_pages shared_committed_pages mdl_pages_allocated " +
+        "pfn_database_committed_pages system_page_table_committed_pages " +
+        "contiguous_pages_allocated"),
+    VMCNT: diSchema(
+        "revision:C flags:H page_fault_count:C peak_working_set:SZ " +
+        "working_set:SZ quota_peak_paged_pool:SZ quota_paged_pool:SZ " +
+        "quota_peak_nonpaged_pool:SZ quota_nonpaged_pool:SZ " +
+        "pagefile_usage:SZ peak_pagefile_usage:SZ peak_virtual_size:SZ " +
+        "virtual_size:SZ private_usage:SZ private_working_set:SZ " +
+        "shared_commit_usage:SZ job_shared_commit_usage:SZ " +
+        "job_private_commit_usage:SZ job_peak_private_commit_usage:SZ " +
+        "job_private_commit_limit:SZ job_total_commit_limit:SZ"),
+    PROC: diSchema("pid:H peb:A handle:A exe_name_hex:S"),
+    PEB: diSchema(
+        "peb:A image_base:A ldr:A process_parameters:A process_heap:A " +
+        "api_set_map:A being_debugged:B nt_global_flag:H os_major:C " +
+        "os_minor:C os_build:C number_of_heaps:C process_heaps:A"),
+    HEAP: diSchema("index:C handle:A is_default:B"),
+    PARAM: diSchema(
+        "flags:H debug_flags:H console_handle:A stdin:A stdout:A stderr:A " +
+        "image_path_hex:S command_line_hex:S current_dir_hex:S " +
+        "dll_path_hex:S window_title_hex:S desktop_info_hex:S " +
+        "shell_info_hex:S env_count:C"),
+    ENVSTR: diSchema("index:C value_hex:S"),
+    THREAD: diSchema(
+        "tid:H dbg_id:H suspend_count:C priority_class:H priority:H " +
+        "teb:A peb:A client_pid:H client_tid:H stack_start:A " +
+        "stack_size:H stack_base:A stack_limit:A dealloc_stack:A " +
+        "last_error:H tls_pointer:A context_rva:H context_size:H " +
+        "backing_start:A backing_size:H"),
+    CTX: diSchema(
+        "tid:H arch:H size:H ip:A sp:A bp:A flags:H ax:A bx:A cx:A dx:A " +
+        "si:A di:A r8:A r9:A r10:A r11:A r12:A r13:A r14:A r15:A " +
+        "fs_base:A gs_base:A dr0:A dr1:A dr2:A dr3:A dr6:A dr7:A"),
+    MOD: diSchema(
+        "base:A end:A size:H timestamp:H checksum:H image_path_hex:S " +
+        "module_name_hex:S source:E symbol_file_hex:S file_version_hex:S " +
+        "product_version_hex:S file_flags_hex:H file_os_hex:H " +
+        "file_type_hex:H file_subtype_hex:H entry:A pe_machine:H " +
+        "pe_subsystem:C pdb_sig:E pdb_guid:G pdb_age:C pdb_timestamp:H " +
+        "pdb_path_hex:S"),
+    MODSEC: diSchema(
+        "base:A index:C name_hex:S start:A end:A vsize:H vaddr:H " +
+        "raw_size:H raw_ptr:H characteristics:H"),
+    MAPMETA: diSchema(
+        "mode:E regions_source:E saved_source:E region_count:C " +
+        "saved_count:C saved_bytes:SZ readable_count:C readable_bytes:SZ " +
+        "meta_flags:MF"),
+    REGION: diSchema(
+        "base:A end:A size:H state:ST protect:P type:TY alloc_base:A " +
+        "alloc_protect:P flags:RF"),
+    SAVED: diSchema("start:A end:A size:H"),
+    EXC: diSchema(
+        "tid:H code:H flags:H record:A address:A num_params:C arg0:A " +
+        "arg1:A arg2:A arg3:A arg4:A arg5:A arg6:A arg7:A arg8:A " +
+        "arg9:A arg10:A arg11:A arg12:A arg13:A arg14:A context_size:H " +
+        "context_rva:H"),
+    UNLOADED: diSchema(
+        "base:A end:A size:H timestamp:H checksum:H name_hex:S"),
+    TNAME: diSchema("tid:H name_hex:S"),
+    TINFO: diSchema(
+        "tid:H dump_flags:H dump_error:H exit_status:H create_time:H " +
+        "exit_time:H kernel_time:H user_time:H start_address:A affinity:H"),
+    COMMENT: diSchema("kind:E bytes_hex:HX"),
+    FUNCHDR: diSchema(
+        "size_header:H size_descriptor:H size_native_descriptor:H " +
+        "size_function_entry:H num_descriptors:C size_align_pad:H"),
+    FUNCDESC: diSchema(
+        "index:C min_addr:A max_addr:A base_addr:A entry_count:C " +
+        "align_pad:H"),
+    HANDLEHDR: diSchema(
+        "size_header:H size_descriptor:H count:C reserved:H"),
+    HANDLE: diSchema(
+        "index:C handle:A type_name_hex:S object_name_hex:S " +
+        "attributes:H granted_access:H handle_count:C pointer_count:C " +
+        "object_info_rva:H reserved0:H"),
+    WARN: diSchema("code:E detail_hex:S"),
+    ERROR: diSchema("code:E detail_hex:S")
+};
+
+// В PerfInfo много счётчиков/страничных величин: для них dec вместо hex.
+(function () {
+    var schema = DI_SCHEMA.SYSMEM_PERF;
+    var pageFields = {
+        available_pages: true,
+        committed_pages: true,
+        commit_limit: true,
+        peak_commitment: true,
+        resident_available_pages: true,
+        shared_committed_pages: true
+    };
+    var countPattern =
+        /(_count|_allocs|_frees|_hits|_calls|_fills|_switches|_ios|_flushes)$/;
+
+    for (var i = 0; i < schema.length; i++) {
+        if (pageFields[schema[i].name]) {
+            schema[i].type = "PG";
+        } else if (countPattern.test(schema[i].name)) {
+            schema[i].type = "C";
+        }
+    }
+})();
+
+var DI_SCHEMA_INDEX = {};
+
+for (var diTag in DI_SCHEMA) {
+    if (Object.prototype.hasOwnProperty.call(DI_SCHEMA, diTag)) {
+        var diMap = {};
+
+        for (var diIdx = 0; diIdx < DI_SCHEMA[diTag].length; diIdx++) {
+            diMap[DI_SCHEMA[diTag][diIdx].name] = diIdx;
+        }
+
+        DI_SCHEMA_INDEX[diTag] = diMap;
+    }
+}
+
+var DI_PREFIX = {
+    CAP: "cap", ENV: "env", SYS: "sys", MISC: "misc",
+    SYSMEM: "sysmem", SYSMEM_BASIC: "sysmem.basic",
+    SYSMEM_FILECACHE: "sysmem.filecache",
+    SYSMEM_BASICPERF: "sysmem.basicperf", SYSMEM_PERF: "sysmem.perf",
+    VMCNT: "vmcnt", PROC: "proc", PEB: "peb", HEAP: "heap",
+    PARAM: "param", ENVSTR: "envstr", THREAD: "thread", CTX: "ctx",
+    MOD: "module", MODSEC: "modsec", MAPMETA: "mapmeta",
+    REGION: "region", SAVED: "saved", EXC: "exception",
+    UNLOADED: "unloaded", TNAME: "threadname", TINFO: "threadinfo",
+    COMMENT: "comment", FUNCHDR: "funchdr", FUNCDESC: "funcdesc",
+    HANDLEHDR: "handlehdr", HANDLE: "handle", WARN: "warn",
+    ERROR: "error"
+};
+
+// Колонки для компактного (без -v) табличного вывода повторяющихся записей.
+var DI_NORMAL_TABLES = {
+    HEAP: ["index", "handle", "is_default"],
+    THREAD: ["tid", "dbg_id", "teb", "peb", "stack_base", "stack_limit",
+             "dealloc_stack", "last_error", "tls_pointer", "context_size"],
+    CTX: ["tid", "ip", "sp", "bp", "flags", "ax", "bx", "cx", "dx", "si",
+          "di"],
+    MOD: ["base", "end", "size", "module_name_hex", "file_version_hex",
+          "image_path_hex"],
+    MODSEC: ["base", "index", "name_hex", "start", "end", "vsize", "vaddr",
+             "raw_size", "raw_ptr", "characteristics"],
+    REGION: ["base", "end", "size", "state", "protect", "type", "alloc_base",
+             "alloc_protect", "flags"],
+    SAVED: ["start", "end", "size"],
+    UNLOADED: ["base", "end", "size", "timestamp", "checksum", "name_hex"],
+    TNAME: ["tid", "name_hex"],
+    TINFO: ["tid", "exit_status", "create_time", "exit_time", "kernel_time",
+            "user_time", "start_address", "affinity"],
+    FUNCDESC: ["index", "min_addr", "max_addr", "base_addr", "entry_count",
+               "align_pad"],
+    HANDLE: ["index", "handle", "type_name_hex", "object_name_hex",
+             "granted_access"],
+    ENVSTR: ["index", "value_hex"]
+};
+
+function diSchemaEntry(tag, name) {
+    var schema = DI_SCHEMA[tag];
+
+    if (!schema) {
+        return null;
+    }
+
+    var idx = DI_SCHEMA_INDEX[tag][name];
+
+    if (idx === undefined) {
+        return null;
+    }
+
+    return schema[idx];
+}
+
+function diRawValue(rec, tag, name) {
+    var entry = diSchemaEntry(tag, name);
+
+    if (entry === null) {
+        return "-";
+    }
+
+    var idx = DI_SCHEMA_INDEX[tag][name];
+    return idx < rec.fields.length ? rec.fields[idx] : "-";
+}
+
+function diTrimHex(raw) {
+    var text = String(raw).toLowerCase();
+    var trimmed = text.replace(/^0+/, "");
+    return trimmed.length > 0 ? trimmed : "0";
+}
+
+function diFlagNames(value, kind) {
+    if (value === null || value === undefined) {
+        return [];
+    }
+
+    var names = [];
+
+    if (kind === "region") {
+        if (value & 1) names.push("saved_any");
+        if (value & 2) names.push("saved_all");
+        if (value & 4) names.push("readable");
+    } else if (kind === "meta") {
+        if (value & 1) names.push("state");
+        if (value & 2) names.push("protect");
+        if (value & 4) names.push("type");
+        if (value & 8) names.push("alloc_base");
+        if (value & 16) names.push("alloc_protect");
+        if (value & 32) names.push("saved");
+        if (value & 64) names.push("readable");
+    }
+
+    return names;
+}
+
+function diFormatValue(type, raw, name, verbose) {
+    if (raw === undefined || raw === null || raw === "-") {
+        return "-";
+    }
+
+    if (type === "A") {
+        return "0x" + diTrimHex(raw);
+    }
+
+    if (type === "H") {
+        var text = "0x" + diTrimHex(raw);
+
+        if (verbose && /(^|_)(size|bytes)$/.test(name || "")) {
+            var num = Number("0x" + raw);
+
+            if (isFinite(num) && num >= 0) {
+                text += " (" + formatHumanSize(num) + ")";
+            }
+        }
+
+        return text;
+    }
+
+    if (type === "C") {
+        var count = dumpInfoHexNumber(raw);
+        return count === null ? raw : String(count);
+    }
+
+    if (type === "SZ") {
+        var bytes = dumpInfoHexNumber(raw);
+
+        if (bytes === null) {
+            return raw;
+        }
+
+        var human = formatHumanSize(bytes);
+        return verbose
+            ? "0x" + diTrimHex(raw) + " (" + human + ")"
+            : human;
+    }
+
+    if (type === "PG") {
+        var pages = dumpInfoHexNumber(raw);
+
+        if (pages === null) {
+            return raw;
+        }
+
+        return String(pages) + " (" +
+               formatHumanSize(pages * diPageSize) + ")";
+    }
+
+    if (type === "HX") {
+        return raw === "" ? "-" : "0x" + raw;
+    }
+
+    if (type === "B") {
+        return raw === "1" ? "yes" : (raw === "0" ? "no" : raw);
+    }
+
+    if (type === "S") {
+        var decoded = dumpInfoDecodeString(raw);
+        return decoded === null ? "-" : decoded;
+    }
+
+    if (type === "P") {
+        var prot = dumpInfoProtectName(dumpInfoHexNumber(raw));
+        var protHex = "0x" + diTrimHex(raw);
+
+        if (verbose && prot !== "") {
+            return protHex + " (" + prot + ")";
+        }
+
+        return protHex;
+    }
+
+    if (type === "ST") {
+        return dumpInfoStateName(dumpInfoHexNumber(raw));
+    }
+
+    if (type === "TY") {
+        var ty = dumpInfoTypeName(dumpInfoHexNumber(raw));
+        return ty !== "" ? ty : "-";
+    }
+
+    if (type === "RF" || type === "MF") {
+        var value = dumpInfoHexNumber(raw);
+        var flags = diFlagNames(value, type === "RF" ? "region" : "meta");
+        var flagsHex = "0x" + diTrimHex(raw);
+
+        if (verbose) {
+            return flags.length > 0
+                ? flagsHex + " (" + flags.join(", ") + ")"
+                : flagsHex + " (none)";
+        }
+
+        return flagsHex;
+    }
+
+    return raw === "" ? "-" : raw;
+}
+
+function diVal(rec, tag, name, verbose, quoteString) {
+    var entry = diSchemaEntry(tag, name);
+
+    if (entry === null) {
+        return "-";
+    }
+
+    var raw = diRawValue(rec, tag, name);
+
+    if (quoteString && entry.type === "S") {
+        var decoded = dumpInfoDecodeString(raw);
+
+        if (decoded === null) {
+            return "-";
+        }
+
+        return formatQuotedString(decoded);
+    }
+
+    return diFormatValue(entry.type, raw, entry.name, verbose);
+}
+
+function diDisplayName(name) {
+    return String(name).replace(/_hex$/, "");
+}
+
+function diKVLine(prefix, rec, tag, names) {
+    var parts = [];
+
+    for (var i = 0; i < names.length; i++) {
+        parts.push(diDisplayName(names[i]) + "=" +
+                   diVal(rec, tag, names[i], false, true));
+    }
+
+    return prefix + ": " + parts.join(" ");
+}
+
+function diDecNumber(raw) {
+    var value = dumpInfoHexNumber(raw);
+    return value === null ? "-" : String(value);
+}
+
+function diCommentText(rec) {
+    var kind = diRawValue(rec, "COMMENT", "kind");
+    var hex = diRawValue(rec, "COMMENT", "bytes_hex");
+
+    if (!hex || hex === "-") {
+        return "-";
+    }
+
+    var out = "";
+
+    if (kind === "W") {
+        for (var i = 0; i + 3 < hex.length; i += 4) {
+            var code = parseInt(hex.substr(i, 4), 16);
+
+            if (code === 0) {
+                continue;
+            }
+
+            if (code === 0x0a || code === 0x0d || code === 0x09 ||
+                code >= 0x20) {
+                out += String.fromCharCode(code);
+            } else {
+                out += ".";
+            }
+        }
+    } else {
+        for (var j = 0; j + 1 < hex.length; j += 2) {
+            var b = parseInt(hex.substr(j, 2), 16);
+
+            if (b === 0) {
+                continue;
+            }
+
+            out += (b === 0x0a || b === 0x0d || b === 0x09 ||
+                    (b >= 0x20 && b < 0x7f))
+                ? String.fromCharCode(b)
+                : ".";
+        }
+    }
+
+    return out;
+}
+
+function diFormatNormalLine(tag, rec) {
+    var prefix = DI_PREFIX[tag] || tag.toLowerCase();
+
+    if (tag === "CAP") {
+        return diKVLine(prefix, rec, tag, DI_SCHEMA.CAP.map(function (e) {
+            return e.name;
+        }));
+    }
+
+    if (tag === "ENV") {
+        return diKVLine(prefix, rec, tag, DI_SCHEMA.ENV.map(function (e) {
+            return e.name;
+        }));
+    }
+
+    if (tag === "SYS") {
+        var csd = diVal(rec, tag, "csd_hex", false, true);
+        return "sys: arch=" + diVal(rec, tag, "arch", false, false) +
+               " cpu_count=" + diVal(rec, tag, "cpu_count", false, false) +
+               " os=" + diDecNumber(diRawValue(rec, tag, "major")) + "." +
+               diDecNumber(diRawValue(rec, tag, "minor")) + "." +
+               diDecNumber(diRawValue(rec, tag, "build")) +
+               " platform=" +
+               diVal(rec, tag, "platform_id", false, false) +
+               " product=" +
+               diVal(rec, tag, "product_type", false, false) +
+               " level=" + diVal(rec, tag, "level", false, false) +
+               " revision=" + diVal(rec, tag, "revision", false, false) +
+               " suite=" + diVal(rec, tag, "suite_mask", false, false) +
+               " csd=" + csd;
+    }
+
+    if (tag === "MISC") {
+        return diKVLine(prefix, rec, tag, [
+            "pid", "create_time", "user_time", "kernel_time",
+            "integrity_level", "protected_process", "max_mhz",
+            "current_mhz", "build_string_hex", "dbg_build_string_hex",
+            "process_cookie"
+        ]);
+    }
+
+    if (tag === "SYSMEM") {
+        return diKVLine(prefix, rec, tag, [
+            "revision", "flags", "size"
+        ]);
+    }
+
+    if (tag === "SYSMEM_BASIC") {
+        return diKVLine(prefix, rec, tag, [
+            "page_size", "physical_pages", "lowest_phys_page",
+            "highest_phys_page", "allocation_granularity", "min_user_addr",
+            "max_user_addr", "active_affinity", "processor_count"
+        ]);
+    }
+
+    if (tag === "SYSMEM_FILECACHE") {
+        return diKVLine(prefix, rec, tag, [
+            "current_size", "peak_size", "page_fault_count", "flags"
+        ]);
+    }
+
+    if (tag === "SYSMEM_BASICPERF") {
+        return diKVLine(prefix, rec, tag, [
+            "available_pages", "committed_pages", "commit_limit",
+            "peak_commitment"
+        ]);
+    }
+
+    if (tag === "SYSMEM_PERF") {
+        return diKVLine(prefix, rec, tag, [
+            "available_pages", "committed_pages", "commit_limit",
+            "peak_commitment", "page_fault_count",
+            "resident_available_pages", "shared_committed_pages"
+        ]);
+    }
+
+    if (tag === "VMCNT") {
+        return diKVLine(prefix, rec, tag, [
+            "page_fault_count", "working_set", "peak_working_set",
+            "private_usage", "private_working_set", "pagefile_usage",
+            "virtual_size"
+        ]);
+    }
+
+    if (tag === "PROC") {
+        return diKVLine(prefix, rec, tag, [
+            "pid", "peb", "handle", "exe_name_hex"
+        ]);
+    }
+
+    if (tag === "PEB") {
+        return "peb: " + diVal(rec, tag, "peb", false, false) +
+               " image_base=" +
+               diVal(rec, tag, "image_base", false, false) +
+               " ldr=" + diVal(rec, tag, "ldr", false, false) +
+               " params=" +
+               diVal(rec, tag, "process_parameters", false, false) +
+               " heap=" +
+               diVal(rec, tag, "process_heap", false, false) +
+               " api_set=" +
+               diVal(rec, tag, "api_set_map", false, false) +
+               " debugged=" +
+               diVal(rec, tag, "being_debugged", false, false) +
+               " nt_global=" +
+               diVal(rec, tag, "nt_global_flag", false, false) +
+               " os=" + diDecNumber(diRawValue(rec, tag, "os_major")) + "." +
+               diDecNumber(diRawValue(rec, tag, "os_minor")) + "." +
+               diDecNumber(diRawValue(rec, tag, "os_build")) +
+               " heaps=" +
+               diVal(rec, tag, "number_of_heaps", false, false) +
+               " heaps_ptr=" +
+               diVal(rec, tag, "process_heaps", false, false);
+    }
+
+    if (tag === "PARAM") {
+        return diKVLine(prefix, rec, tag, [
+            "image_path_hex", "command_line_hex", "current_dir_hex",
+            "env_count"
+        ]);
+    }
+
+    if (tag === "MAPMETA") {
+        return diKVLine(prefix, rec, tag, [
+            "mode", "regions_source", "saved_source", "region_count",
+            "saved_count", "saved_bytes", "readable_count",
+            "readable_bytes", "meta_flags"
+        ]);
+    }
+
+    if (tag === "EXC") {
+        var args = [];
+        var count = dumpInfoHexNumber(diRawValue(rec, tag, "num_params"));
+
+        if (count !== null) {
+            count = Math.min(count, 15);
+
+            for (var ai = 0; ai < count; ai++) {
+                args.push(diVal(rec, tag, "arg" + ai, false, false));
+            }
+        }
+
+        return "exception: tid=" + diVal(rec, tag, "tid", false, false) +
+               " code=" + diVal(rec, tag, "code", false, false) +
+               " flags=" + diVal(rec, tag, "flags", false, false) +
+               " address=" + diVal(rec, tag, "address", false, false) +
+               " args=[" + args.join(", ") + "]" +
+               " context=" +
+               diVal(rec, tag, "context_size", false, false) + "@" +
+               diVal(rec, tag, "context_rva", false, false);
+    }
+
+    if (tag === "COMMENT") {
+        return "comment [" + diRawValue(rec, tag, "kind") + "]: " +
+               formatQuotedString(diCommentText(rec));
+    }
+
+    if (tag === "FUNCHDR" || tag === "HANDLEHDR") {
+        return diKVLine(prefix, rec, tag, DI_SCHEMA[tag].map(function (e) {
+            return e.name;
+        }));
+    }
+
+    if (tag === "WARN" || tag === "ERROR") {
+        return prefix + " [" + diRawValue(rec, tag, "code") + "]: " +
+               formatQuotedString(
+                   diVal(rec, tag, "detail_hex", false, false));
+    }
+
+    if (DI_SCHEMA[tag]) {
+        return diKVLine(prefix, rec, tag, DI_SCHEMA[tag].map(function (e) {
+            return e.name;
+        }));
+    }
+
+    return prefix + ": " + rec.fields.join(" ");
+}
+
+function diPadRight(text, width) {
+    var value = String(text);
+    return value + spaces(Math.max(0, width - value.length));
+}
+
+function diPadLeftText(text, width) {
+    var value = String(text);
+    return spaces(Math.max(0, width - value.length)) + value;
+}
+
+function printDumpInfoNormal(records) {
+    var entries = [];
+    var widths = {};
+
+    for (var r = 0; r < records.length; r++) {
+        var rec = records[r];
+        var tag = rec.tag;
+        var cols = DI_NORMAL_TABLES[tag];
+
+        if (!cols) {
+            entries.push({
+                prefix: null,
+                text: diFormatNormalLine(tag, rec)
+            });
+            continue;
+        }
+
+        var cells = [];
+        var schema = DI_SCHEMA[tag];
+        var colWidths = widths[tag];
+
+        if (!colWidths) {
+            colWidths = [];
+            widths[tag] = colWidths;
+        }
+
+        for (var c = 0; c < cols.length; c++) {
+            var entry = diSchemaEntry(tag, cols[c]);
+            var value = diVal(rec, tag, cols[c], false, false);
+
+            if (tag === "REGION" && cols[c] === "flags") {
+                value = diFormatValue("RF", diRawValue(rec, tag, "flags"),
+                                      "flags", false);
+            }
+
+            cells.push(value);
+
+            if (colWidths[c] === undefined || value.length > colWidths[c]) {
+                colWidths[c] = value.length;
+            }
+
+            if (!entry) {
+                cells[c] = value;
+            }
+        }
+
+        entries.push({
+            prefix: DI_PREFIX[tag] || tag.toLowerCase(),
+            tag: tag,
+            cells: cells
+        });
+    }
+
+    for (var e = 0; e < entries.length; e++) {
+        var item = entries[e];
+
+        if (item.prefix === null) {
+            host.diagnostics.debugLog(item.text, "\n");
+            continue;
+        }
+
+        var line = item.prefix;
+        var cols2 = DI_NORMAL_TABLES[item.tag];
+        var colWidths2 = widths[item.tag];
+
+        for (var k = 0; k < item.cells.length; k++) {
+            var schemaEntry = diSchemaEntry(item.tag, cols2[k]);
+            var type = schemaEntry ? schemaEntry.type : "H";
+            var cell = item.cells[k];
+            var padded = (type === "A" || type === "H" || type === "HX")
+                ? diPadLeftText(cell, colWidths2[k])
+                : diPadRight(cell, colWidths2[k]);
+
+            line += "  " + padded;
+        }
+
+        host.diagnostics.debugLog(line.replace(/\s+$/, ""), "\n");
+    }
+}
+
+function printDumpInfoVerbose(records) {
+    var first = true;
+
+    for (var r = 0; r < records.length; r++) {
+        var rec = records[r];
+        var tag = rec.tag;
+        var prefix = DI_PREFIX[tag] || tag.toLowerCase();
+        var schema = DI_SCHEMA[tag];
+
+        if (!first) {
+            host.diagnostics.debugLog("\n");
+        }
+
+        first = false;
+        host.diagnostics.debugLog("[", prefix, "]\n");
+
+        if (tag === "COMMENT") {
+            host.diagnostics.debugLog("  kind : ",
+                diVal(rec, tag, "kind", true, false), "\n");
+            host.diagnostics.debugLog("  bytes: ",
+                diVal(rec, tag, "bytes_hex", true, false), "\n");
+            host.diagnostics.debugLog("  text : ",
+                formatQuotedString(diCommentText(rec)), "\n");
+            continue;
+        }
+
+        if (!schema) {
+            for (var fi = 0; fi < rec.fields.length; fi++) {
+                host.diagnostics.debugLog("  field", fi + 1, " : ",
+                    rec.fields[fi], "\n");
+            }
+            continue;
+        }
+
+        var width = 0;
+
+        for (var wi = 0; wi < schema.length; wi++) {
+            var displayName = diDisplayName(schema[wi].name);
+
+            if (displayName.length > width) {
+                width = displayName.length;
+            }
+        }
+
+        for (var i = 0; i < schema.length; i++) {
+            var entry = schema[i];
+            var raw = i < rec.fields.length ? rec.fields[i] : "-";
+            var value = diFormatValue(entry.type, raw, entry.name, true);
+
+            if (entry.type === "S" && raw !== "-") {
+                var decoded = dumpInfoDecodeString(raw);
+
+                if (decoded !== null) {
+                    value = formatQuotedString(decoded);
+                }
+            }
+
+            host.diagnostics.debugLog("  ",
+                diPadRight(diDisplayName(entry.name), width),
+                " : ", value, "\n");
+        }
+
+        for (var extra = schema.length; extra < rec.fields.length; extra++) {
+            host.diagnostics.debugLog("  field", extra + 1, " : ",
+                rec.fields[extra], "\n");
+        }
+    }
+}
+
+function parseDumpInfoSectionsArg(raw) {
+    var text = raw === undefined ? "" : String(raw).trim();
+
+    if (!text) {
+        return { normalized: "info", error: null };
+    }
+
+    var tokens = text.split(/[,\s]+/);
+    var known = {
+        info: true, process: true, threads: true, modules: true,
+        map: true, extras: true, handles: true
+    };
+    var selected = {};
+    var hasAll = false;
+    var count = 0;
+
+    for (var i = 0; i < tokens.length; i++) {
+        var token = tokens[i].trim().toLowerCase();
+
+        if (!token) {
+            continue;
+        }
+
+        if (token === "all") {
+            hasAll = true;
+            continue;
+        }
+
+        if (!Object.prototype.hasOwnProperty.call(known, token)) {
+            return { normalized: null, error: "invalid section: " + token };
+        }
+
+        if (!selected[token]) {
+            selected[token] = true;
+            count++;
+        }
+    }
+
+    if (hasAll && count > 0) {
+        return {
+            normalized: null,
+            error: "all cannot be combined with other sections"
+        };
+    }
+
+    if (hasAll) {
+        return { normalized: "all", error: null };
+    }
+
+    if (count === 0) {
+        return { normalized: "info", error: null };
+    }
+
+    var order = ["info", "process", "threads", "modules", "map", "extras",
+                 "handles"];
+    var normalized = [];
+
+    for (var j = 0; j < order.length; j++) {
+        if (selected[order[j]]) {
+            normalized.push(order[j]);
+        }
+    }
+
+    return { normalized: normalized.join(","), error: null };
+}
+
+function runScriptDumpInfo(attrs, flags) {
+    var verbose = !!(flags && flags.verbose);
+    var parsed = parseDumpInfoSectionsArg(attrs.sections);
+
+    if (parsed.error !== null) {
+        host.diagnostics.debugLog("error: ", parsed.error, "\n");
+        return;
+    }
+
+    var records = queryDumpInfoRaw(parsed.normalized);
+
+    if (records === null) {
+        host.diagnostics.debugLog(
+            "error: dumpinfo unavailable (extension not loaded)\n");
+        return;
+    }
+
+    diPageSize = 0x1000;
+
+    for (var ri = 0; ri < records.length; ri++) {
+        if (records[ri].tag === "ENV" && records[ri].fields.length > 4) {
+            var ps = dumpInfoHexNumber(records[ri].fields[4]);
+
+            if (ps !== null && ps > 0) {
+                diPageSize = ps;
+            }
+        }
+    }
+
+    if (verbose) {
+        printDumpInfoVerbose(records);
+    } else {
+        printDumpInfoNormal(records);
+    }
 }
 
 // ---------------------------------------------------------------------------
