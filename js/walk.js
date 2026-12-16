@@ -50,9 +50,8 @@
 //        включительно, а L?count задаёт число элементов ширины поиска;
 //        без -r поиск идёт по всей пользовательской памяти процесса;
 //   -n count — максимум найденных адресов (поиск останавливается на лимите);
-//   -vv — после найденного адреса печатать kind региона из кэша карты памяти
-//        (heap/stack/image/...); переопределяет -v; с -c kind остаётся после
-//        адреса перед " | ";
+//   -v — после найденного адреса печатать kind региона из кэша карты памяти
+//        (heap/stack/image/...); с -c kind остаётся после адреса перед " | ";
 //   -c command — выполнить команду WinDbg для каждого найденного адреса,
 //        %x заменяется на hex-адрес; команда идёт последней.
 //
@@ -137,15 +136,14 @@ var commandTable = {
         run: runHeap
     },
     s: {
-        usage: 's [-w|-d|-q] <value> [-r start end | -r start L?count] [-n count] [-v|-vv] [-c command]',
+        usage: 's [-w|-d|-q] <value> [-r start end | -r start L?count] [-n count] [-v] [-c command]',
         flags: {
             '-w': 'word',
             '-d': 'dword',
             '-q': 'qword',
             '-r': { name: 'range', parse: parseRange, optional: true },
             '-n': { name: 'limit', parse: parseLimit },
-            '-v': 'verbose',
-            '-vv': 'verboseKind'
+            '-v': 'verbose'
         },
         attrs: [
             { name: 'value', required: true }
@@ -5296,16 +5294,21 @@ function memoryRegionAt(address) {
 
 // Одна строка региона для mm -v и mm <address>:
 // base end size kind type state protect detail readable.
-// base/end, size и kind выровнены пробелами слева; size — hex без 0x
-// (ширина sizeWidth — самое широкое значение в карте), kind — маленькими
-// буквами, readable — yes/no.
-function formatMemoryRegion(region, addressWidth, sizeWidth) {
+// В списке (aligned !== false) base/end, size и kind выровнены пробелами
+// слева; для одиночного адреса (aligned === false) ширины колонок не
+// выравниваются. size — hex без 0x, kind — маленькими буквами,
+// readable — yes/no.
+function formatMemoryRegion(region, addressWidth, sizeWidth, aligned) {
     var kind = (region.kind || "-").toLowerCase();
+    var useAlign = aligned !== false;
+    var baseWidth = useAlign ? addressWidth : 0;
+    var sizeColumnWidth = useAlign ? sizeWidth : 0;
+    var kindWidth = useAlign ? MEMORY_MAP_KIND_WIDTH : 0;
 
-    return padLeftText(region.base.toString(16).toLowerCase(), addressWidth) + " " +
-           padLeftText(region.end.toString(16).toLowerCase(), addressWidth) + " " +
-           padLeftText(region.size.toString(16), sizeWidth) + " " +
-           padLeftText(kind, MEMORY_MAP_KIND_WIDTH) + " " +
+    return padLeftText(region.base.toString(16).toLowerCase(), baseWidth) + " " +
+           padLeftText(region.end.toString(16).toLowerCase(), baseWidth) + " " +
+           padLeftText(region.size.toString(16), sizeColumnWidth) + " " +
+           padLeftText(kind, kindWidth) + " " +
            (region.type || "-") + " " +
            region.state + " " +
            (region.protect || "-") + " " +
@@ -6139,29 +6142,18 @@ function reportOtherExtra(address, region, digits) {
     reportRawBytesExtra("other", address, digits);
 }
 
-function reportUnknownExtra(address, region, map, digits) {
-    // Если карта хипов уже была собрана, неизвестный регион может оказаться
-    // хиповой страницей, которую !address не классифицировал. Саму карту
-    // здесь не строим.
-    if (heapMapCache !== null) {
-        var allocation = findHeapAllocation(heapMapCache, address);
-
-        if (allocation !== null) {
-            var heapLines = formatHeapAllocationLines(
-                allocation, heapMapCache, digits);
-
-            for (var i = 0; i < heapLines.length; i++) {
-                host.diagnostics.debugLog(heapLines[i], "\n");
-            }
-
-            if (allocation.heap !== undefined) {
-                host.diagnostics.debugLog(
-                    formatHeapMetadataLine(
-                        allocation.heap, getPointerSize(), digits), "\n");
-            }
-
-            return;
+function reportUnknownExtra(address, region, map, digits, allocation) {
+    // Если в уже собранной карте хипов нашлась аллокация (регион, который
+    // !address не классифицировал как heap), сама строка аллокации уже
+    // напечатана вызывающим; добавляем только метаданные кучи.
+    if (allocation !== null) {
+        if (allocation.heap !== undefined) {
+            host.diagnostics.debugLog(
+                formatHeapMetadataLine(
+                    allocation.heap, getPointerSize(), digits), "\n");
         }
+
+        return;
     }
 
     var bytes = readBytesAt(address, 16);
@@ -6248,21 +6240,9 @@ function formatHeapMetadataLine(heapAddress, pointerSize, digits) {
     }
 }
 
-function reportHeapExtra(address, region, map, digits, kindInfo) {
+function reportHeapExtra(address, region, map, digits, kindInfo, allocation) {
     var pointerSize = kindInfo.pointerSize;
-    var heapMap = getHeapMap(false);
-    var allocation = findHeapAllocation(heapMap, address);
-    var heapAddress = null;
-
-    if (allocation !== null) {
-        var lines = formatHeapAllocationLines(allocation, heapMap, digits);
-
-        for (var i = 0; i < lines.length; i++) {
-            host.diagnostics.debugLog(lines[i], "\n");
-        }
-
-        heapAddress = allocation.heap;
-    }
+    var heapAddress = allocation !== null ? allocation.heap : null;
 
     if (heapAddress === null) {
         heapAddress = parseHeapHandleFromDetail(region.detail);
@@ -6279,10 +6259,32 @@ function reportHeapExtra(address, region, map, digits, kindInfo) {
 function reportMemoryExtra(address, region, map, digits) {
     var kindInfo = parseMemoryKindInfo(region.kind);
     var baseKind = kindInfo.base;
+    var heapLike = baseKind === "heap" || baseKind === "pageheap" ||
+                   baseKind === "segment_heap";
+    var heapMap = heapMapCache;
+    var allocation = null;
 
-    if (baseKind === "heap" || baseKind === "pageheap" ||
-        baseKind === "segment_heap") {
-        reportHeapExtra(address, region, map, digits, kindInfo);
+    // Первой всегда идёт строка из кэша карты аллокаций, если адрес в нём
+    // есть. Если кэша ещё нет, строим его лениво только для heap-видов;
+    // для остальных регионов карту хипов не строим.
+    if (heapMap !== null) {
+        allocation = findHeapAllocation(heapMap, address);
+    } else if (heapLike) {
+        heapMap = getHeapMap(false);
+        allocation = findHeapAllocation(heapMap, address);
+    }
+
+    if (allocation !== null) {
+        var lines = formatHeapAllocationLines(allocation, heapMap, digits);
+
+        for (var i = 0; i < lines.length; i++) {
+            host.diagnostics.debugLog(lines[i], "\n");
+        }
+    }
+
+    if (heapLike) {
+        reportHeapExtra(
+            address, region, map, digits, kindInfo, allocation);
     } else if (baseKind === "stack") {
         reportStackExtra(address, region, map, kindInfo.pointerSize, digits);
     } else if (baseKind === "teb") {
@@ -6298,7 +6300,7 @@ function reportMemoryExtra(address, region, map, digits) {
         // разбирается.
         return;
     } else {
-        reportUnknownExtra(address, region, map, digits);
+        reportUnknownExtra(address, region, map, digits, allocation);
     }
 }
 
@@ -6330,8 +6332,12 @@ function runMemoryMap(attrs, flags) {
         var region = findMemoryRegion(map, attrs.address);
 
         if (region !== null) {
-            // -v для одного адреса: дополнительная информация по виду
-            // памяти от частного к общему; строка региона идёт последней.
+            // Строка региона из кэша карты памяти идёт первой для всех видов
+            // памяти; -v добавляет детальную информацию после неё.
+            host.diagnostics.debugLog(
+                formatMemoryRegion(
+                    region, map.addressWidth, map.sizeWidth, false), "\n");
+
             if (verbose) {
                 try {
                     reportMemoryExtra(
@@ -6342,10 +6348,6 @@ function runMemoryMap(attrs, flags) {
                         error.message, "\n");
                 }
             }
-
-            host.diagnostics.debugLog(
-                formatMemoryRegion(
-                    region, map.addressWidth, map.sizeWidth), "\n");
         }
 
         if (statistics) {
@@ -6454,8 +6456,8 @@ function runS(attrs, flags) {
 
     var limit = flags && flags.limit !== undefined ? flags.limit : null;
     var command = flags && flags.command ? flags.command : null;
-    // -vv переопределяет -v: kind печатается, даже если заданы оба флага.
-    var showKind = !!(flags && flags.verboseKind);
+    // -v включает вывод kind после найденного адреса.
+    var showKind = !!(flags && flags.verbose);
     var pattern;
     var search;
 
@@ -6479,7 +6481,7 @@ function runS(attrs, flags) {
     var kindMapLoaded = false;
     var kindMap = null;
 
-    // kind региона для -vv: кэш карты памяти строится лениво, только при
+    // kind региона для -v: кэш карты памяти строится лениво, только при
     // первой находке; ошибка построения карты не ломает поиск (kind "-").
     function regionKind(address) {
         if (!kindMapLoaded) {
