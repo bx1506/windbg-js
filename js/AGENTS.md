@@ -5,7 +5,7 @@
 ## Файлы
 
 - Скрипты: `js\`.
-- `walk.js` — обход `std::list` и `std::map`, команды `list`, `tree`, `heap`, `s`, `mm`.
+- `walk.js` — обход `std::list` и `std::map`, команды `list`, `tree`, `heap`, `s`, `mem`, `dumpinfo`.
 - Комментарии в коде — на русском.
 - Не коммить без явного указания пользователя.
 
@@ -963,12 +963,12 @@ Windows 8 он берётся из `FirstAllocationOffset` и на x86 встр�
   карту, только если `heapMapCache === null`: тогда задаются `ctx.collector`
   и `ctx.collectorGrid`, после цикла кэш пишется с `sorted: false` и
   вызывается `applyHeapMapToMemoryMap()`. Если кэш уже есть, хуки не
-  задаются и обход идёт без сохранения (обновление — `mm -f`). Работает при
+  задаются и обход идёт без сохранения (обновление — `mem -f`). Работает при
   любых флагах (`-v`, `-flt`, `-stat`, `-n`); `heap <addr>` и `heap -x` кэш
   не собирают.
-- **`mm -v <address>`**, **`s -v`** и **`s -flt`** — режимы, требующие
+- **`mem -v <address>`**, **`s -v`** и **`s -flt`** — режимы, требующие
   достоверных типов: вызывают `getHeapMap(false)` (строят кэш при
-  отсутствии). `-f` у `mm` вызывает `getHeapMap(true)` и перестраивает кэш
+  отсутствии). `-f` у `mem` вызывает `getHeapMap(true)` и перестраивает кэш
   принудительно.
 - **Уточнение `unknown`**: `heapMapOverlapsRegion(heapMap, base, end)`
   двоичным поиском по отсортированным `allocations` проверяет пересечение
@@ -1022,57 +1022,84 @@ null, `limit` — null, `statistics` — false, `hits`/`matches` — true).
 блоки (`busy: false`), `internal`-обёртки LFH (`entry` с `internal`) и
 `lfhGrid`-сетки, покрывающие все LFH-слоты.
 
-`mm -v <address>` выводит информацию в порядке: сначала строка региона из
-кэша карты памяти (одинаково для всех видов памяти), затем детальная
-информация: сначала строка(и) из кэша карты аллокаций `heapMapCache`, если
-адрес там найден (для heap-видов кэш при отсутствии строится лениво; для
-не-heap видов — только используется уже построенный), затем разбор по виду
-памяти. Диспетчер — `reportMemoryExtra(address, region, map, digits)`; вид
-нормализуется `parseMemoryKindInfo`: `heap32/64`, `stack32/64`, `teb32/64`,
-`peb32/64`, `other32/64`, `pageheap32/64` дают базовый вид и pointerSize
-4/8. Каждый вид — отдельная функция:
+`mem -v <address>` выводит информацию в порядке: строка региона из кэша
+карты памяти; затем `formatRegionDetails` — блок `region`
+(`allocBase`/`allocProtect`/`flags` из `#REGION`), строка `saved`
+(сохранённый диапазон `map.savedRanges`, содержащий адрес) и `map`
+(`limited`/`fallback`); затем разбор по виду памяти. Диспетчер —
+`reportMemoryExtra(address, region, map, digits)`; вид нормализуется
+`parseMemoryKindInfo`: `heap32/64`, `stack32/64`, `teb32/64`, `peb32/64`,
+`other32/64`, `pageheap32/64` дают базовый вид и pointerSize 4/8. Для
+heap-видов `heapMapCache` строится лениво при отсутствии; `runMemoryMap`
+для `-v <address>` также заранее вызывает `getHeapMap(false)` +
+`applyHeapMapToMemoryMap()`. Каждый вид — отдельная функция:
 
-- **heap/pageheap/segment_heap** — `reportHeapExtra`:
-  `formatHeapAllocationLines(record, map, digits)` (запись из
-  `heapMapCache`: `formatHeapRecord` + для `lfh` строка
-  `parent <addr>: ...`; parent ищется в кэше по `record.parent`), затем
-  `formatHeapMetadataLine(heap, pointerSize, digits)` — `xorKey`, `lfhKey`,
-  `segments`, `protected` (через `readHeapEncoding`, `readLfhKey`,
-  `collectHeapSegments`, `isProtectedHeap`); для `segment_heap` —
-  `type segment_heap (walk not implemented)`. Кэш хипов строится лениво
-  только здесь (для heap-видов).
+- **heap/pageheap/segment_heap** — `reportHeapPathExtra` (путь в формате
+  `heap -x`, без `stats:`/`problems:`): `formatHeapXLine` (`xorKey`,
+  `lfhKey`, `protected` через `readHeapEncoding`/`readLfhKey`/
+  `isProtectedHeap`; для `segment_heap` — `type segment_heap (walk not
+  implemented)`); `virtual` — `virtualBlock <addr>: reserve ... commit ...`;
+  `lfh` — `formatHeapSegmentLine` по parent entry, затем `lfhSubsegment`
+  (`blockSize`/`blockCount` из `lfhGrid`, `blockOffset =
+  addressDelta(grid.address, grid.parent)`) и `lfhEntry` (`index`, `used`,
+  `unused`, `busy`); `entry` — `segment` (`first`/`last`/`pages` читаются из
+  `_HEAP_SEGMENT` по `segment`/`segmentBase`, `-` при ошибке чтения) и
+  `entry` через `formatHeapEntryFields`. Если аллокация не найдена —
+  `allocation: not found in heap cache`; heap handle берётся из allocation,
+  иначе из `Handle:` в `detail`, иначе `region.base`. Старые
+  `formatHeapAllocationLines`/`formatHeapMetadataLine`/`reportHeapExtra`
+  остаются в файле, но `reportMemoryExtra` их больше не вызывает.
 - **stack** — `reportStackExtra`: `parseThreadDetail` разбирает
-  `[~idx; pid.tid]` из `detail`, `findTebRegion` ищет teb-регион с тем же
-  `tid` по `memoryMapCache`, из TEB читаются `StackBase`, `StackLimit`,
-  `DeallocationStack`.
+  `[~idx; pid.tid]` из `detail`, запись потока берётся из
+  `dumpInfoCache.threads` (`findDumpInfoThreadByTid`), fallback —
+  `findTebRegion` + чтение TEB (`StackBase`, `StackLimit`,
+  `DeallocationStack`). Печатаются поток, `teb`/`base`/`limit`/
+  `deallocation`, `saved` (`stackStart`/`stackSize` из `#THREAD`), `offset`
+  от `StackBase`, `ctx` из `findDumpInfoCtxByTid`/`formatCtxLine` (`ip` с
+  ближайшим символом через `nearestSymbolAt`, `sp`, `bp`, `flags`).
 - **teb** — `reportTebExtra`: `getTebOffsets(pointerSize)` (x64: stackBase
   0x8, stackLimit 0x10, self 0x30, clientId 0x40, tls 0x58, peb 0x60,
   lastError 0x68, deallocationStack 0x1478; x86: 0x4/0x8/0x18/0x20/0x2c/
-  0x30/0x34/0xe0c), поля `self`, `peb`, `tls`, `lastError`, границы стека.
-- **peb** — `reportPebExtra`: `getPebOffsets` (x64: beingDebugged 0x2,
-  imageBase 0x10, ldr 0x18, processParameters 0x20, processHeap 0x30,
-  apiSetMap 0x68, numberOfHeaps 0xe8, osMajor 0x118, osMinor 0x11c,
-  osBuild 0x120, imagePathName 0x60, commandLine 0x70; x86:
-  0x2/0x8/0xc/0x10/0x18/0x38/0x88/0xa4/0xa8/0xac/0x38/0x40);
-  `CommandLine`/`ImagePathName` — `UNICODE_STRING` из
-  `ProcessParameters`, читаются `tryReadUnicodeString`.
-- **image** — `reportImageExtra`: `listDebuggerModules` парсит вывод `lm`
-  (адреса/имя), `decodePeInfo` читает DOS/PE-заголовки, таблицу секций,
-  `machine`, `timestamp`, `subsystem`, `entryRva`, ищет секцию по RVA
-  (`headers` для RVA < SizeOfHeaders), права секции — `peSectionProtection`
-  (r/w/x из Characteristics). `detail` из `!address` — `[имя; "путь"]`,
-  это не архитектура; архитектура берётся из machine (x64/x86/arm64).
-- **other** — `reportOtherExtra`: по `detail`:
+  0x30/0x34/0xe0c). `peb`/`tls`/`lastError`/границы стека и `clientPid`/
+  `clientTid`/`stackStart`/`stackSize` берутся из `#THREAD`
+  (`findDumpInfoThreadByTeb`), `self` и недостающие поля — чтением памяти по
+  смещениям; `ctx` — из `#CTX` по `tid`.
+- **peb** — `reportPebExtra`: если `dumpInfoCache.peb.peb` совпал с адресом,
+  печатает PID, `beingDebugged`, `imageBase`, `ldr`, `processHeap`, `heaps`,
+  `apiSetMap`, версию ОС, `ntGlobalFlag`, `exe` из `#PROC`, список `heap[i]`
+  из `#HEAP` и `params` (`imagePath`, `commandLine`, `currentDir`) из
+  `#PARAM`. Fallback — `getPebOffsets` (x64: beingDebugged 0x2, imageBase
+  0x10, ldr 0x18, processParameters 0x20, processHeap 0x30, apiSetMap 0x68,
+  numberOfHeaps 0xe8, osMajor 0x118, osMinor 0x11c, osBuild 0x120,
+  imagePathName 0x60, commandLine 0x70; x86: 0x2/0x8/0xc/0x10/0x18/0x38/
+  0x88/0xa4/0xa8/0xac/0x38/0x40) и чтение `UNICODE_STRING` через
+  `tryReadUnicodeString`.
+- **image** — `reportImageExtra`: `findDumpInfoModuleByAddress` ищет модуль по
+  `#MOD`; секция — по `#MODSEC` (`start`/`end`), fallback — `decodePeInfo`
+  (DOS/PE-заголовки, таблица секций, `machine`, `timestamp`, `subsystem`,
+  `entryRva`, `peSectionProtection`). `nearestSymbolAt` выполняет
+  `ln <address>` и вытаскивает `module!symbol+0x..`; без результата —
+  `<module>+0x<rva> (no symbol/export)`. Печатаются `symbol` в первой строке,
+  `module`, `image`, `range`, `rva`, `section` (`vsize`/`raw`/`rawptr`/
+  `chars`/права), `version` (`file`/`product`/`flags`/`os`/`type`/`subtype`),
+  `pdb` (`sig`/`guid`/`age`/`timestamp`/`path`), `symbols` (symbol file), `pe`
+  (`machine`/`subsystem`/`entry`/`timestamp`/`checksum`/`source`). Без
+  dumpinfo — `listDebuggerModules` (`lm`) + `decodePeInfo` без версии/PDB.
+- **other** — `reportOtherExtra`: сначала `reportAnchorExtra`
+  (`findDumpInfoAnchor`: PEB/PEB.ImageBaseAddress/PEB.Ldr/
+  PEB.ProcessParameters/PEB.ProcessHeap/PEB.ApiSetMap, `#HEAP` handles, TEB,
+  сохранённый стек `#THREAD`, базы `#MOD`), затем по `detail`:
   `[User Shared Data]` → `reportKuserExtra` (`KUSER_SHARED_DATA`: 0x30
   NtSystemRoot, 0x260 build, 0x264 product, 0x26c/0x270 major/minor, 0x2d0
   suiteMask, 0x2d4 kdDebuggerEnabled, 0x320 tickCountQuad);
   `[API Set Map]` → `reportApiSetExtra` (`_API_SET_NAMESPACE`: version 0,
   size 4, flags 8, count 0xc, entryOffset 0x10, hashOffset 0x14,
   hashFactor 0x18); иначе `reportRawBytesExtra` — 16 байт hex+ASCII.
-- **unknown** — `reportUnknownExtra`: если `heapMapCache` уже есть, ищет
-  аллокацию (карту не строит!) и печатает её цепочку + heap metadata; иначе
-  16 байт hex+ASCII и эвристика (MZ, heap signature).
-- **free**, **clr** — без доп. вывода (CLR не разбирается).
+- **unknown** — `reportUnknownExtra`: `reportAnchorExtra`; если
+  `heapMapCache` уже есть и аллокация найдена — `reportHeapPathExtra` (карту
+  не строит); иначе 16 байт hex+ASCII и эвристика (MZ, heap signature).
+- **clr** — `clr: not parsed` и 16 байт hex+ASCII; **free** — только строка
+  региона и блок `region`.
 
 Символ `lfhKeySymbolAddress` в `buildHeapMap` сбрасывается, как в
 `runHeap`. Проверено на v2 x64 и x86-дампе: PEB/TEB/stack/image/other/
@@ -1081,7 +1108,7 @@ unknown/heap выводятся без ошибок, x86-смещения TEB/PE
 
 Проверено на v2-дампе: полный `heap` заполняет кэш 5 куч и 1168 аллокаций
 (339 `entry` + 828 `lfh` + 1 `virtual`, совпадает с `stats:` из `heap -v`);
-`mm -v <не-heap>` не создаёт кэш; `mm -v <heap>` без предварительного
+`mem -v <не-heap>` не создаёт кэш; `mem -v <heap>` без предварительного
 `heap` строит кэш лениво и печатает строку аллокации.
 
 ## walk.js: интеграция dumpinfo.dll
@@ -1104,28 +1131,44 @@ unknown/heap выводятся без ошибок, x86-смещения TEB/PE
   `\` как escape-символ. После каждой попытки проверяется `!dumpinfo info`.
   Если все попытки неудачны — `dumpInfoCache.availability = false`,
   повторно `.load` не вызывается.
+- `parseDumpInfoCommand()` разбирает в `dumpInfoCache`: `#PROC`, `#PEB`,
+  `#HEAP`, `#PARAM`, `#THREAD` (tid/dbgId/teb/peb/clientPid/clientTid/
+  stackStart/stackSize/stackBase/stackLimit/deallocStack/lastError/tls),
+  `#CTX` (`ctxs`: tid/arch/size/ip/sp/bp/flags), `#MOD` (все поля, включая
+  timestamp/checksum/symbolFile/версии/entry/machine/subsystem/PDB),
+  `#MODSEC` (секции добавляются в `module.sections` по base), `#MAPMETA`,
+  `#REGION` и `#SAVED`. `mergeDumpInfoCache` обновляет только непустые
+  (`!== null`) части кэша, поэтому запрос `!dumpinfo modules` не стирает
+  потоки/PEB и наоборот.
 - `buildMemoryMapFromDumpInfo()` запрашивает
   `map,modules,threads,process,info` и преобразует `#REGION` в регионы
-  (`state`/`protect`/`type` из hex-кодов, `readable` из флага 4). `kind` и
-  `detail` собираются по якорям: `#MOD` → `image`,
-  `#PEB`/`#PEB.apiSetMap` → `peb`/`[API Set Map]`,
+  (`state`/`protect`/`type` из hex-кодов, `readable` из флага 4, плюс
+  `allocBase`/`allocProtect`/`flags`). `kind` и `detail` собираются по
+  якорям: `#MOD` → `image`, `#PEB`/`#PEB.apiSetMap` → `peb`/`[API Set Map]`,
   `#THREAD` → `teb` и `stack` (`[~dbg_id; pid.tid]`), `User Shared Data`,
   `#HEAP` → `heap` (`[ID: ...; Handle: ...; Type: Segment]`). Регионы
   дробятся по границам якорей (например, один регион с PEB и TEB на
-  несколько строк). В конце вызывается `applyHeapMapToRegions` — при
+  несколько строк); `allocBase`/`allocProtect`/`flags` копируются в каждую
+  часть. В конце собираются `savedRanges` из `#SAVED`, `mapMode`/
+  `metaFlags` из `#MAPMETA` и вызывается `applyHeapMapToRegions` — при
   наличии `heapMapCache` unknown-регионы хипов уточняются как `heap`.
   Модули/потоки/PEB из этого же вызова кэшируются в `dumpInfoCache`.
 - `buildMemoryMap()` сначала вызывает `buildMemoryMapFromDumpInfo()`; если
   тот вернул `null` (dumpinfo отсутствует/ошибка/нет регионов) — старый
-  `buildMemoryMapFromAddress()` через `!address`.
+  `buildMemoryMapFromAddress()` через `!address`. У fallback-карты
+  `savedRanges`/`mapMode` отсутствуют, у регионов нет
+  `allocBase`/`allocProtect`/`flags`.
 - `listDebuggerModules()` сначала использует `dumpInfoCache.modules`
   (или запрашивает `!dumpinfo modules`), и только при отсутствии данных —
   старый разбор `lm`.
 - `reportPebExtra`, `reportTebExtra`, `reportStackExtra` берут поля из
-  `dumpInfoCache.peb`/`param`/`threads`, если запись есть и адрес совпал;
-  иначе читают память по старым смещениям. `getOsVersion()` при наличии
-  dumpinfo использует `#ENV` (`osMajor`/`osMinor`), `getPebAddress()` —
-  `#PEB.peb`. При отсутствии dumpinfo всё работает по-старому.
+  `dumpInfoCache.peb`/`param`/`threads`/`heaps`/`ctxs`, если запись есть и
+  адрес/`tid` совпал; иначе читают память по старым смещениям.
+  `reportImageExtra` использует `dumpInfoCache.modules` (модуль и секции) и
+  `nearestSymbolAt` (`ln`), с fallback на `lm`/`decodePeInfo`.
+  `getOsVersion()` при наличии dumpinfo использует `#ENV`
+  (`osMajor`/`osMinor`), `getPebAddress()` — `#PEB.peb`. При отсутствии
+  dumpinfo всё работает по-старому.
 - Проверка: в cdb без предварительного `.load` скрипт сам загружает
   `ext/x64/dumpinfo.dll` на x64-дампе и `ext/x64/dumpinfo.dll` на x86-дампе
   под x64-cdb (пробуя x86 и получая ошибку загрузки), а при отсутствии
@@ -1145,25 +1188,30 @@ unknown/heap выводятся без ошибок, x86-смещения TEB/PE
   строки UTF-16LE, `B` — `yes`/`no`. Секции проверяются
   `parseDumpInfoSectionsArg`.
 
-## walk.js: команда mm и кэш карты памяти
+## walk.js: команда mem и кэш карты памяти
 
 ```text
-mm [address] [-v] [-stat] [-flt kind[,kind]] [-f]
+mem [address] [-v] [-stat] [-flt kind[,kind]] [-f]
 ```
 
-- Имя `mm` в WinDbg не занято: `.help mm` не находит команд (`m` — это
-  Move Memory; голый `mm` в консоли разбирается как `m` с аргументом и даёт
-  ошибку, но наша команда вызывается через `dx cmd("mm ...")`). Алиаса нет.
+- Имя `mem` в WinDbg не занято: `.help mem` не находит команд (`m` — это
+  Move Memory; голый `mem` в консоли разбирается как `m` с аргументом и даёт
+  ошибку, но наша команда вызывается через `dx cmd("mem ...")`). Алиаса нет.
 - `buildMemoryMap()` один раз строит карту (основной путь — `!dumpinfo map`
   через `buildMemoryMapFromDumpInfo()`, fallback — `!address` через
   `buildMemoryMapFromAddress()`) и сохраняет все регионы
   (включая `MEM_FREE`/`MEM_RESERVE`) в глобальный `memoryMapCache`:
-  `{ regions, readable, addressWidth, sizeWidth }`. Поля региона: `base`, `end` (Int64, end
-  исключающий = `EndAddress+1`), `size` (Number, `end - base`), `type`
-  (`MEM_*` или `""` у free), `state`, `protect`, `kind` (первое слово
-  Usage маленькими буквами: `heap`, `stack`, `image`, `peb`, `teb`, `other`,
-  `free`, `unknown` и т.п.), `detail` (хвост Usage в скобках), `readable`
-  (`MEM_COMMIT` без `PAGE_NOACCESS`/`PAGE_GUARD`).
+  `{ regions, readable, addressWidth, sizeWidth, savedRanges, mapMode, metaFlags }`
+  (`savedRanges`/`mapMode`/`metaFlags` есть только у карты из dumpinfo). Поля
+  региона: `base`, `end` (Int64, end исключающий = `EndAddress+1`), `size`
+  (Number, `end - base`), `type` (`MEM_*` или `""` у free), `state`,
+  `protect`, `kind` (первое слово Usage маленькими буквами: `heap`, `stack`,
+  `image`, `peb`, `teb`, `other`, `free`, `unknown` и т.п.), `detail` (хвост
+  Usage в скобках), `readable` (`MEM_COMMIT` без
+  `PAGE_NOACCESS`/`PAGE_GUARD`). У регионов из dumpinfo дополнительно есть
+  `allocBase`, `allocProtect`, `flags` (`saved_any`/`saved_all`/`readable`);
+  при дроблении региона по якорям они копируются в каждую часть, у
+  fallback-регионов из `!address` — `undefined`.
 - `regions` сортируются по `base`; `readable` — склеенные соседние читаемые
   диапазоны `{ start, end }` (для `s`, чтобы элемент на границе
   PROTECT-регионов не терялся).
@@ -1171,11 +1219,11 @@ mm [address] [-v] [-stat] [-flt kind[,kind]] [-f]
   при ошибке старый кэш не затирается. `memoryRegionAt(address)` ищет регион
   двоичным поиском по кэшу (при отсутствии кэша строит его) и возвращает
   объект региона или `null` — это API для будущих команд.
-- `mm` без параметров — принудительно перестроить кэш и напечатать
-  `regions: 0x<hex> (<dec>)`. `mm <address>`, `mm -v` и `mm -stat` работают
+- `mem` без параметров — принудительно перестроить кэш и напечатать
+  `regions: 0x<hex> (<dec>)`. `mem <address>`, `mem -v` и `mem -stat` работают
   с кэшем (строят его только если он ещё пуст); для обновления в живом
-  процессе нужен отдельный вызов `mm`.
-- `mm -stat` — общая статистика по памяти из кэша (`printMemoryStats`):
+  процессе нужен отдельный вызов `mem`.
+- `mem -stat` — общая статистика по памяти из кэша (`printMemoryStats`):
   строка `memory: regions 0x.. (N)  size 0x.. (N)`, затем группы `state:`,
   `type:`, `kind:`, `protect (commit):` (для protect учитываются только
   `MEM_COMMIT`) и итог `readable: regions ... size ...`. Строки группы
@@ -1185,33 +1233,35 @@ mm [address] [-v] [-stat] [-flt kind[,kind]] [-f]
   (`0x<hex> (<dec>)`). После каждого размера (в `memory:`, строках групп и
   `readable:`) дополнительно печатается `formatHumanSize(size)` — одно
   число с единицей `B`/`KB`/`MB`/`GB`/`TB`/`PB`, степени 1024, округление
-  до двух знаков; это только для `mm -stat`, в `mm -v` размеры без него.
+  до двух знаков; это только для `mem -stat`, в `mem -v` размеры без него.
   С `-v` статистика идёт после списка регионов, с `<address>` — после
   строки региона.
-- `mm <address>` печатает одну строку региона; адрес разбирается как
+- `mem <address>` печатает одну строку региона; адрес разбирается как
   hex/0n, с обратными кавычками, а также как символ/выражение (`?`). Если
   адрес не входит ни в один регион, ничего не печатается (как `heap -x`).
   Для одиночного адреса (`hasAddress`) строка региона печатается с
   `formatMemoryRegion(..., false)`: без выравнивания ширины колонок
-  (base/end/size/kind без ведущих пробелов); список `mm -v` выравнивается
-  как раньше. С `-v` для одного адреса (`mm -v <address>`) после строки
-  региона печатается детальная информация по виду памяти; перед этим
-  `getHeapMap(false)` гарантирует наличие кэша хипов (в этом режиме он
+  (base/end/size/kind без ведущих пробелов); список `mem -v` выравнивается
+  как раньше. С `-v` для одного адреса (`mem -v <address>`) после строки
+  региона печатается `formatRegionDetails` (`region` с
+  `alloc_base`/`alloc_protect`/`flags`, `saved` по `map.savedRanges`, `map`
+  для `limited`/`fallback`) и детальная информация по виду памяти; перед
+  этим `getHeapMap(false)` гарантирует наличие кэша хипов (в этом режиме он
   строится, если отсутствует), а `unknown`-регионы карты памяти
   уточняются через `applyHeapMapToMemoryMap()`.
-- `mm -flt kind[,kind]` — тот же `parseKindFilter`/`kindMatchesFilter`, что
+- `mem -flt kind[,kind]` — тот же `parseKindFilter`/`kindMatchesFilter`, что
   и у `s`. Наличие `-flt` (как и `-v <address>`) требует кэш хипов:
   `getHeapMap(false)` + `applyHeapMapToMemoryMap()` до фильтрации.
-  Фильтруются: список `mm -v`, статистика `printMemoryStats(map, kindFilter)`
-  и одиночный адрес (`mm <address>` печатает регион только при совпадении
+  Фильтруются: список `mem -v`, статистика `printMemoryStats(map, kindFilter)`
+  и одиночный адрес (`mem <address>` печатает регион только при совпадении
   kind). Без `-v`/`-stat`/адреса печатается `regions: ...` — число
   подходящих регионов.
-- `mm -f` — `getHeapMap(true)`: принудительно перестроить кэш карты хипов
+- `mem -f` — `getHeapMap(true)`: принудительно перестроить кэш карты хипов
   до обработки остальных флагов/адреса; ошибка построения печатается и
-  команда завершается. Без других параметров `mm -f` также перестраивает
-  карту памяти (обычное поведение `mm` без аргументов) и печатает
+  команда завершается. Без других параметров `mem -f` также перестраивает
+  карту памяти (обычное поведение `mem` без аргументов) и печатает
   `regions: ...`.
-- `mm -v` печатает все регионы по одной строке:
+- `mem -v` печатает все регионы по одной строке:
   `base end size kind type state protect detail readable`.
   - `base`/`end` — hex без ведущих нулей, пробелы слева до ширины самой
     длинной адресной пары в карте (`map.addressWidth`, вычисляется в
@@ -1257,7 +1307,7 @@ s [-w|-d|-q] <value> [-r start end | -r start L?count] [-n count] [-flt kind[,ki
 - Без `-r` поиск идёт по всей пользовательской памяти (x64 до
   `0x800000000000`, x86 до `0x100000000`): читаемые диапазоны берутся из
   глобального кэша карты памяти (`getMemoryMap().readable`, см. команду
-  `mm`), т.е. из `!address` один раз, а не на каждый вызов `s`. Явный
+  `mem`), т.е. из `!address` один раз, а не на каждый вызов `s`. Явный
   диапазон до 64 КБ сначала читается напрямую (без `!address`); если
   чтение не удалось, поиск повторяется по карте регионов.
 - `!vprot` для проверки диапазона не нужен: native `s` и наше чтение
@@ -1281,7 +1331,7 @@ s [-w|-d|-q] <value> [-r start end | -r start L?count] [-n count] [-flt kind[,ki
   kind печатается `-`). Без `-c` kind печатается как есть через один пробел
   после адреса. Только с `-c` колонка kind занимает
   `MEMORY_MAP_KIND_WIDTH` (10) символов и выравнивается вправо пробелами
-  слева, как в `mm -v`: иначе при kind разной длины (`heap`, `stack`,
+  слева, как в `mem -v`: иначе при kind разной длины (`heap`, `stack`,
   `unknown`) разделитель `|` и продолжения разъезжались бы. С `-c`
   колонка — `адрес` + пробел + kind ширины 10, разделитель и выравнивание
   продолжений считаются от её длины; `%x` по-прежнему заменяется только

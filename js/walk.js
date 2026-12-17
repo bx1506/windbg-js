@@ -16,37 +16,39 @@
 //   dx @$scriptContents.cmd("s -w 5a4d -r 00007ff6`ce070000 L?1")
 //   dx @$scriptContents.cmd("s -d fedcba00 -n 5")
 //   dx @$scriptContents.cmd("s -q 1122334455667788 -r 01526000 01526010")
-//   dx @$scriptContents.cmd("mm")
-//   dx @$scriptContents.cmd("mm 0x0000011e26c12000")
-//   dx @$scriptContents.cmd("mm -v 0x0000011e26c12000")
-//   dx @$scriptContents.cmd("mm -v")
+//   dx @$scriptContents.cmd("mem")
+//   dx @$scriptContents.cmd("mem 0x0000011e26c12000")
+//   dx @$scriptContents.cmd("mem -v 0x0000011e26c12000")
+//   dx @$scriptContents.cmd("mem -v")
 //   dx @$scriptContents.cmd("dumpinfo")
 //   dx @$scriptContents.cmd("dumpinfo map,threads")
 //   dx @$scriptContents.cmd("dumpinfo process -v")
 //
-// Команда mm: карта памяти с глобальным кэшем на скрипт.
-//   Без параметров — перестроить карту по !address и напечатать число
-//        регионов. mm <address> и mm -v используют кэш (если его ещё нет,
-//        карта строится один раз).
-//   mm <address> — одна строка региона, содержащего адрес;
-//   mm -v <address> — то же плюс детальная информация по виду памяти после
-//        строки региона: heap (аллокация -> parent -> heap metadata), stack
-//        (поток + границы из TEB), teb/peb (поля _TEB/_PEB), image
-//        (модуль, RVA, PE-секция), other (KUSER_SHARED_DATA,
+// Команда mem: карта памяти с глобальным кэшем на скрипт.
+//   Без параметров — перестроить карту (dumpinfo/!address) и напечатать
+//        число регионов. mem <address> и mem -v используют кэш (если его
+//        ещё нет, карта строится один раз).
+//   mem <address> — одна строка региона, содержащего адрес;
+//   mem -v <address> — строка региона, затем подробные сведения: блок
+//        region (alloc_base/alloc_protect/flags/saved из dumpinfo) и блок
+//        по kind: heap (путь в формате heap -x), stack (поток, границы TEB,
+//        сохранённый стек, контекст), teb/peb (поля _TEB/_PEB, контекст,
+//        кучи, параметры процесса), image (модуль, секция, версия, PDB,
+//        ближайший символ/экспорт как ln), other (KUSER_SHARED_DATA,
 //        API_SET_NAMESPACE, raw bytes), unknown (raw bytes + эвристика);
 //        кэш карты хипов при отсутствии строится; unknown-регионы,
 //        пересекающиеся с аллокациями, уточняются как heap; clr/free —
-//        только регион;
-//   mm -v — все регионы по одной строке:
+//        только регион/пометка;
+//   mem -v — все регионы по одной строке:
 //        base end size kind type state protect detail readable
 //        (end исключающий; kind — heap/stack/image/... маленькими буквами,
 //        detail — хвост Usage в скобках или "-", readable — yes/no).
-//   mm -stat — общая статистика по памяти из кэша: итог, разбивка по
+//   mem -stat — общая статистика по памяти из кэша: итог, разбивка по
 //        state/type/kind/protect (commit) и readable.
-//   mm -flt kind[,kind] — фильтр регионов по kind (для списка -v,
+//   mem -flt kind[,kind] — фильтр регионов по kind (для списка -v,
 //        статистики -stat и одного адреса); кэш хипов при отсутствии
 //        строится, unknown-регионы уточняются;
-//   mm -f — принудительно перестроить кэш карты хипов (и уточнить
+//   mem -f — принудительно перестроить кэш карты хипов (и уточнить
 //        unknown-регионы карты памяти).
 //   Другие команды могут брать регион по адресу из кэша через
 //   memoryRegionAt(address); s берёт из кэша читаемые диапазоны.
@@ -88,8 +90,8 @@
 //
 // Карта аллокаций по всем хипам (heapMapCache) не имеет отдельной команды:
 // она собирается лениво. Полный обход команды heap (без адреса хипа и без
-// -x) заодно обновляет кэш; mm -v <address>, s -v и s -flt при отсутствии
-// кэша строят его; mm -f перестраивает принудительно. Если кэш уже есть,
+// -x) заодно обновляет кэш; mem -v <address>, s -v и s -flt при отсутствии
+// кэша строят его; mem -f перестраивает принудительно. Если кэш уже есть,
 // при построении/обновлении карты памяти unknown-регионы, пересекающиеся с
 // аллокациями, помечаются как heap.
 //
@@ -165,8 +167,8 @@ var commandTable = {
         ],
         run: runS
     },
-    mm: {
-        usage: 'mm [address] [-v] [-stat] [-flt kind[,kind]] [-f]',
+    mem: {
+        usage: 'mem [address] [-v] [-stat] [-flt kind[,kind]] [-f]',
         flags: {
             '-v': 'verbose',
             '-stat': 'statistics',
@@ -4645,7 +4647,7 @@ function runHeap(attrs, flags) {
 
     // Полный обход собирает карту аллокаций только если кэша ещё нет;
     // при существующем кэше обход идёт без collector-хуков (обновление —
-    // через mm -f).
+    // через mem -f).
     var collectHeapMap = heapMapCache === null;
     var collectedAllocations = collectHeapMap ? [] : null;
 
@@ -4730,8 +4732,8 @@ function runHeap(attrs, flags) {
 // Отдельной команды нет. Кэш собирается лениво:
 //   - полный обход heap (без адреса хипа и без -x) собирает его, только
 //     если кэша ещё нет; при существующем кэше обход идёт без сохранения;
-//   - mm -v <address> и s -v строят его при отсутствии (getHeapMap(false));
-//   - mm -f перестраивает принудительно (getHeapMap(true));
+//   - mem -v <address> и s -v строят его при отсутствии (getHeapMap(false));
+//   - mem -f перестраивает принудительно (getHeapMap(true));
 //   - если кэш есть, applyHeapMapToRegions помечает unknown-регионы
 //     карты памяти, пересекающиеся с аллокациями, как heap.
 //
@@ -5394,6 +5396,7 @@ var dumpInfoCache = {
     heaps: null,
     param: null,
     threads: null,
+    ctxs: null,
     modules: null
 };
 
@@ -5524,6 +5527,7 @@ function parseDumpInfoCommand(sections) {
         heaps: null,
         param: null,
         threads: null,
+        ctxs: null,
         modules: null,
         mapMeta: null,
         regions: null,
@@ -5638,6 +5642,20 @@ function parseDumpInfoCommand(sections) {
                 lastError: dumpInfoHexNumber(f(15)),
                 tls: dumpInfoHexAddress(f(16))
             });
+        } else if (tag === "#CTX") {
+            if (bundle.ctxs === null) {
+                bundle.ctxs = [];
+            }
+
+            bundle.ctxs.push({
+                tid: f(1) === "-" ? null : f(1).toLowerCase(),
+                arch: f(2),
+                size: f(3),
+                ip: f(4),
+                sp: f(5),
+                bp: f(6),
+                flags: f(7)
+            });
         } else if (tag === "#MOD") {
             if (bundle.modules === null) {
                 bundle.modules = [];
@@ -5647,10 +5665,56 @@ function parseDumpInfoCommand(sections) {
                 base: dumpInfoHexAddress(f(1)),
                 end: dumpInfoHexAddress(f(2)),
                 size: dumpInfoHexNumber(f(3)),
+                timestamp: dumpInfoHexNumber(f(4)),
+                checksum: dumpInfoHexNumber(f(5)),
                 imagePath: dumpInfoDecodeString(f(6)),
                 moduleName: dumpInfoDecodeString(f(7)),
-                source: f(8)
+                source: f(8),
+                symbolFile: dumpInfoDecodeString(f(9)),
+                fileVersion: dumpInfoDecodeString(f(10)),
+                productVersion: dumpInfoDecodeString(f(11)),
+                fileFlags: dumpInfoHexNumber(f(12)),
+                fileOs: dumpInfoHexNumber(f(13)),
+                fileType: dumpInfoHexNumber(f(14)),
+                fileSubtype: dumpInfoHexNumber(f(15)),
+                entry: dumpInfoHexAddress(f(16)),
+                peMachine: dumpInfoHexNumber(f(17)),
+                peSubsystem: dumpInfoHexNumber(f(18)),
+                pdbSig: f(19) === "-" ? null : f(19),
+                pdbGuid: f(20) === "-" ? null : f(20),
+                pdbAge: dumpInfoHexNumber(f(21)),
+                pdbTimestamp: dumpInfoHexNumber(f(22)),
+                pdbPath: dumpInfoDecodeString(f(23)),
+                sections: []
             });
+        } else if (tag === "#MODSEC") {
+            if (bundle.modules !== null) {
+                var secBase = dumpInfoHexAddress(f(1));
+                var secModule = null;
+
+                for (var sm = bundle.modules.length - 1; sm >= 0; sm--) {
+                    if (bundle.modules[sm].base !== null &&
+                        secBase !== null &&
+                        compareAddress(bundle.modules[sm].base, secBase) === 0) {
+                        secModule = bundle.modules[sm];
+                        break;
+                    }
+                }
+
+                if (secModule !== null) {
+                    secModule.sections.push({
+                        index: dumpInfoHexNumber(f(2)),
+                        name: dumpInfoDecodeString(f(3)),
+                        start: dumpInfoHexAddress(f(4)),
+                        end: dumpInfoHexAddress(f(5)),
+                        vsize: dumpInfoHexNumber(f(6)),
+                        vaddr: dumpInfoHexNumber(f(7)),
+                        rawSize: dumpInfoHexNumber(f(8)),
+                        rawPtr: dumpInfoHexNumber(f(9)),
+                        characteristics: dumpInfoHexNumber(f(10))
+                    });
+                }
+            }
         } else if (tag === "#MAPMETA") {
             bundle.mapMeta = {
                 mode: f(1),
@@ -5719,6 +5783,10 @@ function mergeDumpInfoCache(bundle) {
 
     if (bundle.threads !== null) {
         dumpInfoCache.threads = bundle.threads;
+    }
+
+    if (bundle.ctxs !== null) {
+        dumpInfoCache.ctxs = bundle.ctxs;
     }
 
     if (bundle.modules !== null) {
@@ -5993,7 +6061,10 @@ function dumpInfoSplitRegions(regions, anchors) {
                     ? best.kind
                     : dumpInfoDefaultRegionKind(region),
                 detail: best !== null ? best.detail : "",
-                readable: region.readable
+                readable: region.readable,
+                allocBase: region.allocBase,
+                allocProtect: region.allocProtect,
+                flags: region.flags
             };
 
             out.push(piece);
@@ -6047,7 +6118,10 @@ function buildMemoryMapFromDumpInfo() {
             protect: protect,
             kind: "",
             detail: "",
-            readable: (flags & 4) !== 0
+            readable: (flags & 4) !== 0,
+            allocBase: rr.allocBase,
+            allocProtect: rr.allocProtect,
+            flags: flags
         });
     }
 
@@ -6230,11 +6304,29 @@ function buildMemoryMapFromDumpInfo() {
 
     applyHeapMapToRegions(classified);
 
+    var savedRanges = [];
+
+    if (bundle.saved !== null) {
+        for (var sr = 0; sr < bundle.saved.length; sr++) {
+            if (bundle.saved[sr].start !== null &&
+                bundle.saved[sr].end !== null) {
+                savedRanges.push({
+                    start: bundle.saved[sr].start,
+                    end: bundle.saved[sr].end
+                });
+            }
+        }
+    }
+
     return {
         regions: classified,
         readable: readable,
         addressWidth: addressWidth,
-        sizeWidth: sizeWidth
+        sizeWidth: sizeWidth,
+        savedRanges: savedRanges,
+        mapMode: bundle.mapMeta !== null ? bundle.mapMeta.mode : null,
+        metaFlags: bundle.mapMeta !== null
+            ? bundle.mapMeta.metaFlags : null
     };
 }
 
@@ -6309,6 +6401,24 @@ function findDumpInfoThreadByTid(tid) {
         if ((t.clientTid && t.clientTid.toLowerCase() === wanted) ||
             (t.tid && t.tid.toLowerCase() === wanted)) {
             return t;
+        }
+    }
+
+    return null;
+}
+
+function findDumpInfoCtxByTid(tid) {
+    var ctxs = dumpInfoCache.ctxs;
+
+    if (!ctxs || !tid) {
+        return null;
+    }
+
+    var wanted = String(tid).toLowerCase();
+
+    for (var i = 0; i < ctxs.length; i++) {
+        if (ctxs[i].tid && ctxs[i].tid.toLowerCase() === wanted) {
+            return ctxs[i];
         }
     }
 
@@ -7308,11 +7418,11 @@ function runScriptDumpInfo(attrs, flags) {
 }
 
 // ---------------------------------------------------------------------------
-// Карта памяти: глобальный кэш на скрипт, команда mm.
+// Карта памяти: глобальный кэш на скрипт, команда mem.
 //
 // Один раз выполняется !address; все регионы (MEM_FREE, MEM_RESERVE,
-// MEM_COMMIT) сохраняются в memoryMapCache. Команда mm без параметров
-// перестраивает кэш, mm <address> и mm -v используют готовую карту (или
+// MEM_COMMIT) сохраняются в memoryMapCache. Команда mem без параметров
+// перестраивает кэш, mem <address> и mem -v используют готовую карту (или
 // строят её при первом обращении). Другие команды могут брать регион по
 // адресу через memoryRegionAt(address) — это двоичный поиск по кэшу.
 //
@@ -7557,7 +7667,7 @@ function memoryRegionAt(address) {
     return findMemoryRegion(getMemoryMap(false), address);
 }
 
-// Одна строка региона для mm -v и mm <address>:
+// Одна строка региона для mem -v и mem <address>:
 // base end size kind type state protect detail readable.
 // В списке (aligned !== false) base/end, size и kind выровнены пробелами
 // слева; для одиночного адреса (aligned === false) ширины колонок не
@@ -7586,7 +7696,7 @@ function readReadableRegions() {
     return getMemoryMap(false).readable;
 }
 
-// Размер в человекочитаемом виде для mm -stat: одно число с единицей
+// Размер в человекочитаемом виде для mem -stat: одно число с единицей
 // (B/KB/MB/GB/TB/PB), степени 1024, до двух знаков после запятой.
 function formatHumanSize(bytes) {
     var units = ["B", "KB", "MB", "GB", "TB", "PB"];
@@ -7605,7 +7715,7 @@ function formatHumanSize(bytes) {
     return value.toString() + " " + units[unit];
 }
 
-// Накопитель статистики mm -stat: ключ -> { count, size }.
+// Накопитель статистики mem -stat: ключ -> { count, size }.
 function addMemoryStat(stats, key, size) {
     var entry = stats[key];
 
@@ -7731,7 +7841,7 @@ function printMemoryStats(map, kindFilter) {
 }
 
 // ---------------------------------------------------------------------------
-// Дополнительная информация для mm -v <address> по видам памяти.
+// Дополнительная информация для mem -v <address> по видам памяти.
 // Каждый вид разбирается отдельной функцией; вывод — строки в стиле heap -v,
 // от частного к общему, строка региона печатается вызывающим последней.
 // ---------------------------------------------------------------------------
@@ -7742,7 +7852,7 @@ function normalizeMemoryKind(kind) {
     return lower === "<unknown>" ? "unknown" : lower;
 }
 
-// Разбирает -flt kind[,kind]: список типов сегментов памяти для s и mm.
+// Разбирает -flt kind[,kind]: список типов сегментов памяти для s и mem.
 function parseKindFilter(text) {
     var raw = String(text);
     var tokens = raw.split(",");
@@ -8101,10 +8211,40 @@ function reportTebExtra(address, region, pointerSize, digits) {
         " peb " + formatPointerOrDash(peb, digits) +
         " tls " + formatPointerOrDash(tls, digits) +
         " lastError " + formatHexNumber(lastError), "\n");
+
+    if (rec !== null && rec.clientPid && rec.clientTid) {
+        host.diagnostics.debugLog(
+            " client: pid 0x", rec.clientPid, " tid 0x",
+            rec.clientTid, "\n");
+    } else if (pid !== null && tid !== null) {
+        host.diagnostics.debugLog(
+            " client: pid 0x",
+            (pid.getLowPart() >>> 0).toString(16), " tid 0x",
+            (tid.getLowPart() >>> 0).toString(16), "\n");
+    }
+
     host.diagnostics.debugLog(
         " stack: base " + formatPointerOrDash(stackBase, digits) +
         " limit " + formatPointerOrDash(stackLimit, digits) +
         " deallocation " + formatPointerOrDash(deallocation, digits), "\n");
+
+    if (rec !== null && rec.stackStart !== null &&
+        rec.stackSize !== null) {
+        host.diagnostics.debugLog(
+            " saved: ", toHexAddress(rec.stackStart, digits),
+            "..", toHexAddress(rec.stackStart.add(rec.stackSize), digits),
+            " (0x", rec.stackSize.toString(16), " bytes)\n");
+    }
+
+    var tidText = thread !== null
+        ? thread.tid
+        : (rec !== null ? (rec.clientTid || rec.tid) : null);
+    var ctx = tidText !== null ? findDumpInfoCtxByTid(tidText) : null;
+    var ctxLine = formatCtxLine(ctx, digits);
+
+    if (ctxLine !== null) {
+        host.diagnostics.debugLog(" ", ctxLine, "\n");
+    }
 }
 
 function findTebRegion(map, thread) {
@@ -8183,6 +8323,35 @@ function reportStackExtra(address, region, map, pointerSize, digits) {
         " base " + formatPointerOrDash(stackBase, digits) +
         " limit " + formatPointerOrDash(stackLimit, digits) +
         " deallocation " + formatPointerOrDash(deallocation, digits), "\n");
+
+    if (rec !== null && rec.stackStart !== null &&
+        rec.stackSize !== null) {
+        host.diagnostics.debugLog(
+            " saved: ", toHexAddress(rec.stackStart, digits),
+            "..", toHexAddress(rec.stackStart.add(rec.stackSize), digits),
+            " (0x", rec.stackSize.toString(16), " bytes)\n");
+    }
+
+    if (stackBase !== null) {
+        if (compareAddress(address, stackBase) <= 0) {
+            host.diagnostics.debugLog(
+                " offset: 0x",
+                addressDelta(stackBase, address).toString(16),
+                " below stack base\n");
+        } else {
+            host.diagnostics.debugLog(
+                " offset: 0x",
+                addressDelta(address, stackBase).toString(16),
+                " above stack base\n");
+        }
+    }
+
+    var ctx = thread !== null ? findDumpInfoCtxByTid(thread.tid) : null;
+    var ctxLine = formatCtxLine(ctx, digits);
+
+    if (ctxLine !== null) {
+        host.diagnostics.debugLog(" ", ctxLine, "\n");
+    }
 }
 
 function reportPebExtra(address, region, pointerSize, digits) {
@@ -8226,17 +8395,44 @@ function reportPebExtra(address, region, pointerSize, digits) {
             : majorD + "." + minorD + "." + buildD;
 
         host.diagnostics.debugLog(" os: " + versionD, "\n");
+        host.diagnostics.debugLog(
+            " flags: ntGlobalFlag " +
+            formatHexNumber(pebRec.ntGlobalFlag) + "\n");
+
+        if (dumpInfoCache.proc && dumpInfoCache.proc.exeName) {
+            host.diagnostics.debugLog(
+                " exe  : ", formatQuotedString(dumpInfoCache.proc.exeName),
+                "\n");
+        }
+
+        if (dumpInfoCache.heaps && dumpInfoCache.heaps.length > 0) {
+            for (var hi = 0; hi < dumpInfoCache.heaps.length; hi++) {
+                var hp = dumpInfoCache.heaps[hi];
+
+                if (hp && hp.handle !== null) {
+                    host.diagnostics.debugLog(
+                        " heap[", hi, "]: ",
+                        toHexAddress(hp.handle, digits),
+                        hp.isDefault ? " (default)" : "", "\n");
+                }
+            }
+        }
 
         var paramRec = dumpInfoCache.param;
 
         if (paramsD !== null && paramRec !== null) {
             var imagePathD = paramRec.imagePath;
             var commandLineD = paramRec.commandLine;
+            var currentDirD = paramRec.currentDir;
 
-            if (imagePathD !== null || commandLineD !== null) {
+            if (imagePathD !== null || commandLineD !== null ||
+                currentDirD !== null) {
                 host.diagnostics.debugLog(
                     " params: imagePath " + formatQuotedString(imagePathD) +
-                    " commandLine " + formatQuotedString(commandLineD), "\n");
+                    " commandLine " + formatQuotedString(commandLineD) +
+                    (currentDirD !== null
+                        ? " currentDir " + formatQuotedString(currentDirD)
+                        : ""), "\n");
             }
         }
 
@@ -8433,53 +8629,169 @@ function reportImageExtra(address, region, digits) {
     var detail = String(region.detail || "").trim();
     var match = /^\[\s*([^;]+?)\s*;\s*"(.*)"\s*\]$/.exec(detail);
     var detailName = match ? match[1] : "";
-    var path = match ? match[2] : "";
-    var module = findModuleForAddress(address);
-    var base = module !== null ? module.base : region.base;
-    var name = module !== null
-        ? module.name
-        : (detailName || path.split(/[\\\/]/).pop() || "-");
+    var detailPath = match ? match[2] : "";
+    var richModule = findDumpInfoModuleByAddress(address);
+    var simpleModule = richModule !== null ? null : findModuleForAddress(address);
+    var base = richModule !== null
+        ? richModule.base
+        : (simpleModule !== null ? simpleModule.base : region.base);
+    var name = "-";
+    var path = detailPath;
+
+    if (richModule !== null) {
+        name = richModule.moduleName ||
+               String(richModule.imagePath || "").split(/[\\\/]/).pop() ||
+               detailName || "-";
+        path = richModule.imagePath || detailPath;
+    } else if (simpleModule !== null) {
+        name = simpleModule.name || detailName || "-";
+        path = detailPath || "";
+    } else {
+        name = detailName || String(path).split(/[\\\/]/).pop() || "-";
+    }
+
     var rva = addressDelta(address, base);
 
     if (rva < 0) {
         rva = 0;
     }
 
-    var moduleSize = module !== null
-        ? addressDelta(module.end, module.base)
-        : null;
-    var pe = decodePeInfo(base, rva);
-    var section = pe !== null ? pe.section : null;
-    var arch = pe !== null
-        ? peMachineName(pe.machine)
-        : (getPointerSize() === 8 ? "x64" : "x86");
+    var end = richModule !== null && richModule.end !== null
+        ? richModule.end
+        : (simpleModule !== null ? simpleModule.end : null);
+    var moduleSize = end !== null ? addressDelta(end, base) : null;
+    var section = null;
 
-    host.diagnostics.debugLog(
-        "image " + toHexAddress(address, digits) + ": module " + name +
-        " base " + toHexAddress(base, digits) +
-        (moduleSize === null ? "" : " size 0x" + moduleSize.toString(16)) +
-        " arch " + arch + " rva 0x" + rva.toString(16), "\n");
+    if (richModule !== null && richModule.sections &&
+        richModule.sections.length > 0) {
+        for (var si = 0; si < richModule.sections.length; si++) {
+            var sec = richModule.sections[si];
 
-    if (pe !== null) {
-        var sectionText = " section " + (section === null ? "-" : section.name);
-
-        if (section !== null) {
-            sectionText += ": va 0x" + section.va.toString(16) +
-                           " vsize 0x" + section.vsize.toString(16);
-
-            if (section.characteristics !== null) {
-                sectionText += " chars " +
-                    formatHexNumber(section.characteristics) + " " +
-                    peSectionProtection(section.characteristics);
+            if (sec.start !== null && sec.end !== null &&
+                compareAddress(address, sec.start) >= 0 &&
+                compareAddress(address, sec.end) < 0) {
+                section = {
+                    name: sec.name || "-",
+                    start: sec.start,
+                    end: sec.end,
+                    vsize: sec.vsize,
+                    rawSize: sec.rawSize,
+                    rawPtr: sec.rawPtr,
+                    characteristics: sec.characteristics
+                };
+                break;
             }
         }
+    }
 
-        host.diagnostics.debugLog(sectionText, "\n");
+    var pe = null;
+
+    if (section === null) {
+        pe = decodePeInfo(base, rva);
+
+        if (pe !== null && pe.section !== null) {
+            var psec = pe.section;
+            var pstart = base.add(psec.va);
+
+            section = {
+                name: psec.name,
+                start: pstart,
+                end: pstart.add(psec.vsize),
+                vsize: psec.vsize,
+                rawSize: null,
+                rawPtr: null,
+                characteristics: psec.characteristics
+            };
+        }
+    }
+
+    var symbol = nearestSymbolAt(address);
+    var symbolText = symbol !== null
+        ? symbol
+        : name + "+0x" + rva.toString(16) + " (no symbol/export)";
+
+    host.diagnostics.debugLog(
+        "image  ", toHexAddress(address, digits), ": ", symbolText, "\n");
+    host.diagnostics.debugLog(" module : ", name, "\n");
+    host.diagnostics.debugLog(" image  : ", path || "-", "\n");
+
+    if (moduleSize !== null) {
         host.diagnostics.debugLog(
-            " pe: machine " + formatHexNumber(pe.machine) +
-            " subsystem " + (pe.subsystem === null ? "-" : pe.subsystem) +
-            " timestamp " + formatHexNumber(pe.timestamp) +
-            " entry " + formatHexNumber(pe.entryRva), "\n");
+            " range  : ", toHexAddress(base, digits), "..",
+            toHexAddress(end, digits), " (0x",
+            moduleSize.toString(16), ", ", formatHumanSize(moduleSize),
+            ")\n");
+    }
+
+    host.diagnostics.debugLog(" rva    : 0x", rva.toString(16), "\n");
+
+    if (section !== null) {
+        var secText = " section: " + section.name +
+            " " + toHexAddress(section.start, digits) +
+            ".." + toHexAddress(section.end, digits) +
+            " vsize " + (section.vsize !== null &&
+                         section.vsize !== undefined
+                ? "0x" + section.vsize.toString(16) : "-") +
+            " raw " + (section.rawSize !== null &&
+                       section.rawSize !== undefined
+                ? "0x" + section.rawSize.toString(16) : "-") +
+            " rawptr " + (section.rawPtr !== null &&
+                          section.rawPtr !== undefined
+                ? "0x" + section.rawPtr.toString(16) : "-") +
+            " chars " + formatHexNumber(section.characteristics) +
+            " " + peSectionProtection(section.characteristics);
+
+        host.diagnostics.debugLog(secText, "\n");
+    } else {
+        host.diagnostics.debugLog(" section: -\n");
+    }
+
+    if (richModule !== null) {
+        host.diagnostics.debugLog(
+            " version: file ",
+            richModule.fileVersion || "-",
+            " product ", richModule.productVersion || "-",
+            " flags ", formatHexNumber(richModule.fileFlags),
+            " os ", formatHexNumber(richModule.fileOs),
+            " type ", formatHexNumber(richModule.fileType),
+            " subtype ", formatHexNumber(richModule.fileSubtype), "\n");
+
+        if (richModule.pdbSig !== null) {
+            host.diagnostics.debugLog(
+                " pdb    : ", richModule.pdbSig,
+                richModule.pdbGuid !== null ? " " + richModule.pdbGuid : "",
+                richModule.pdbAge !== null
+                    ? " age " + richModule.pdbAge : "",
+                richModule.pdbTimestamp !== null
+                    ? " timestamp " + formatHexNumber(richModule.pdbTimestamp)
+                    : "",
+                richModule.pdbPath !== null
+                    ? " " + richModule.pdbPath : "", "\n");
+        } else {
+            host.diagnostics.debugLog(" pdb    : -\n");
+        }
+
+        if (richModule.symbolFile) {
+            host.diagnostics.debugLog(
+                " symbols: ", richModule.symbolFile, "\n");
+        }
+
+        host.diagnostics.debugLog(
+            " pe     : machine ",
+            formatHexNumber(richModule.peMachine),
+            " subsystem ", formatHexNumber(richModule.peSubsystem),
+            " entry ",
+            richModule.entry !== null
+                ? toHexAddress(richModule.entry, digits) : "-",
+            " timestamp ", formatHexNumber(richModule.timestamp),
+            " checksum ", formatHexNumber(richModule.checksum),
+            " source ", richModule.source || "-", "\n");
+    } else if (pe !== null) {
+        host.diagnostics.debugLog(
+            " pe     : machine ", formatHexNumber(pe.machine),
+            " subsystem ", formatHexNumber(pe.subsystem),
+            " timestamp ", formatHexNumber(pe.timestamp),
+            " entry ", formatHexNumber(pe.entryRva), "\n");
     }
 }
 
@@ -8539,7 +8851,103 @@ function reportRawBytesExtra(label, address, digits) {
         (bytes === null ? "unreadable" : formatBytesHexAscii(bytes)), "\n");
 }
 
+function findDumpInfoAnchor(address) {
+    var pebRec = dumpInfoCache.peb;
+
+    if (pebRec !== null) {
+        if (pebRec.peb !== null &&
+            compareAddress(pebRec.peb, address) === 0) {
+            return "PEB";
+        }
+
+        if (pebRec.imageBase !== null &&
+            compareAddress(pebRec.imageBase, address) === 0) {
+            return "PEB.ImageBaseAddress";
+        }
+
+        if (pebRec.ldr !== null &&
+            compareAddress(pebRec.ldr, address) === 0) {
+            return "PEB.Ldr";
+        }
+
+        if (pebRec.processParameters !== null &&
+            compareAddress(pebRec.processParameters, address) === 0) {
+            return "PEB.ProcessParameters";
+        }
+
+        if (pebRec.processHeap !== null &&
+            compareAddress(pebRec.processHeap, address) === 0) {
+            return "PEB.ProcessHeap";
+        }
+
+        if (pebRec.apiSetMap !== null &&
+            compareAddress(pebRec.apiSetMap, address) === 0) {
+            return "PEB.ApiSetMap";
+        }
+    }
+
+    var heaps = dumpInfoCache.heaps;
+
+    if (heaps) {
+        for (var hi = 0; hi < heaps.length; hi++) {
+            if (heaps[hi].handle !== null &&
+                compareAddress(heaps[hi].handle, address) === 0) {
+                return "HEAP[" + hi + "]" +
+                       (heaps[hi].isDefault ? " (default)" : "");
+            }
+        }
+    }
+
+    var threads = dumpInfoCache.threads;
+
+    if (threads) {
+        for (var ti = 0; ti < threads.length; ti++) {
+            var th = threads[ti];
+            var threadLabel = "~" + (th.dbgId || th.tid || "?");
+
+            if (th.teb !== null &&
+                compareAddress(th.teb, address) === 0) {
+                return "TEB " + threadLabel;
+            }
+
+            if (th.stackStart !== null && th.stackSize !== null &&
+                compareAddress(address, th.stackStart) >= 0 &&
+                compareAddress(address,
+                               th.stackStart.add(th.stackSize)) < 0) {
+                return "saved stack " + threadLabel;
+            }
+        }
+    }
+
+    var modules = dumpInfoCache.modules;
+
+    if (modules) {
+        for (var mi = 0; mi < modules.length; mi++) {
+            var mod = modules[mi];
+
+            if (mod.base !== null &&
+                compareAddress(mod.base, address) === 0) {
+                return "module " + (mod.moduleName || "?") + " base";
+            }
+        }
+    }
+
+    return null;
+}
+
+function reportAnchorExtra(address, digits) {
+    var anchor = findDumpInfoAnchor(address);
+
+    if (anchor !== null) {
+        host.diagnostics.debugLog(
+            "anchor : ", anchor, " (", toHexAddress(address, digits),
+            ")\n");
+    }
+}
+
 function reportOtherExtra(address, region, digits) {
+    reportAnchorExtra(address, digits);
+
     var detail = String(region.detail || "").toLowerCase();
 
     if (detail.indexOf("user shared data") >= 0) {
@@ -8556,11 +8964,18 @@ function reportOtherExtra(address, region, digits) {
 }
 
 function reportUnknownExtra(address, region, map, digits, allocation) {
+    reportAnchorExtra(address, digits);
+
     // Если в уже собранной карте хипов нашлась аллокация (регион, который
     // !address не классифицировал как heap), сама строка аллокации уже
     // напечатана вызывающим; добавляем только метаданные кучи.
     if (allocation !== null) {
-        if (allocation.heap !== undefined) {
+        if (heapMapCache !== null) {
+            reportHeapPathExtra(
+                address, region, map, digits,
+                { base: "heap", pointerSize: getPointerSize() },
+                heapMapCache, allocation);
+        } else if (allocation.heap !== undefined) {
             host.diagnostics.debugLog(
                 formatHeapMetadataLine(
                     allocation.heap, getPointerSize(), digits), "\n");
@@ -8600,6 +9015,355 @@ function parseHeapHandleFromDetail(detail) {
     } catch (error) {
         return null;
     }
+}
+
+function findDumpInfoModuleByAddress(address) {
+    var modules = dumpInfoCache.modules;
+
+    if (!modules) {
+        return null;
+    }
+
+    for (var i = 0; i < modules.length; i++) {
+        var mod = modules[i];
+
+        if (mod.base !== null && mod.end !== null &&
+            compareAddress(address, mod.base) >= 0 &&
+            compareAddress(address, mod.end) < 0) {
+            return mod;
+        }
+    }
+
+    return null;
+}
+
+function nearestSymbolAt(address) {
+    try {
+        var output = host.namespace.Debugger.Utility.Control
+            .ExecuteCommand("ln " + address.toString(16));
+
+        for (var line of output) {
+            var text = String(line).trim();
+
+            if (!text || /^Exact matches:/i.test(text)) {
+                continue;
+            }
+
+            var match = /[A-Za-z0-9_.$?@:<>~-]+![A-Za-z0-9_.$?@:<>~-]+(?:\+0x[0-9a-f]+)?/i
+                .exec(text);
+
+            if (match) {
+                return match[0];
+            }
+        }
+    } catch (error) {
+        // символов/экспортов нет — останется module+offset
+    }
+
+    return null;
+}
+
+function formatCtxLine(ctx, digits) {
+    if (ctx === null) {
+        return null;
+    }
+
+    var ipText = "-";
+    var spText = "-";
+    var bpText = "-";
+
+    if (ctx.ip && ctx.ip !== "-") {
+        var ip64 = dumpInfoHexAddress(ctx.ip);
+        ipText = ip64 !== null
+            ? toHexAddress(ip64, digits)
+            : "0x" + diTrimHex(ctx.ip);
+
+        if (ip64 !== null) {
+            var symbol = nearestSymbolAt(ip64);
+
+            if (symbol !== null) {
+                ipText += " (" + symbol + ")";
+            }
+        }
+    }
+
+    if (ctx.sp && ctx.sp !== "-") {
+        var sp64 = dumpInfoHexAddress(ctx.sp);
+        spText = sp64 !== null
+            ? toHexAddress(sp64, digits) : "0x" + diTrimHex(ctx.sp);
+    }
+
+    if (ctx.bp && ctx.bp !== "-") {
+        var bp64 = dumpInfoHexAddress(ctx.bp);
+        bpText = bp64 !== null
+            ? toHexAddress(bp64, digits) : "0x" + diTrimHex(ctx.bp);
+    }
+
+    var text = "ctx    : ip " + ipText + " sp " + spText + " bp " + bpText;
+
+    if (ctx.flags && ctx.flags !== "-") {
+        text += " flags 0x" + diTrimHex(ctx.flags);
+    }
+
+    return text;
+}
+
+function formatRegionDetails(address, region, map, digits) {
+    if (region.allocBase !== undefined ||
+        region.allocProtect !== undefined ||
+        region.flags !== undefined) {
+        var allocBaseText = "-";
+
+        if (region.allocBase !== undefined && region.allocBase !== null) {
+            allocBaseText = toHexAddress(region.allocBase, digits);
+        }
+
+        var allocProtectText = "-";
+
+        if (region.allocProtect !== undefined &&
+            region.allocProtect !== null) {
+            allocProtectText = "0x" +
+                region.allocProtect.toString(16);
+
+            var pn = dumpInfoProtectName(region.allocProtect);
+
+            if (pn !== "") {
+                allocProtectText += " (" + pn + ")";
+            }
+        }
+
+        var flagsText = "-";
+
+        if (region.flags !== undefined && region.flags !== null) {
+            flagsText = "0x" + region.flags.toString(16);
+
+            var flagNames = diFlagNames(region.flags, "region");
+
+            flagsText += flagNames.length > 0
+                ? " (" + flagNames.join(", ") + ")"
+                : " (none)";
+        }
+
+        host.diagnostics.debugLog(
+            "region : alloc_base ", allocBaseText,
+            " alloc_protect ", allocProtectText,
+            " flags ", flagsText, "\n");
+    }
+
+    if (map && map.savedRanges) {
+        for (var i = 0; i < map.savedRanges.length; i++) {
+            var sr = map.savedRanges[i];
+
+            if (compareAddress(address, sr.start) >= 0 &&
+                compareAddress(address, sr.end) < 0) {
+                host.diagnostics.debugLog(
+                    "saved  : ", toHexAddress(sr.start, digits),
+                    "..", toHexAddress(sr.end, digits),
+                    " (+0x", addressDelta(address, sr.start).toString(16),
+                    ")\n");
+                break;
+            }
+        }
+    }
+
+    if (map && map.mapMode && map.mapMode !== "full") {
+        host.diagnostics.debugLog(
+            "map    : ", map.mapMode,
+            map.mapMode === "limited" ? " (no MemoryInfoList)" : " (fallback)",
+            "\n");
+    }
+}
+
+function formatHeapXLine(heapAddress, pointerSize, digits) {
+    var prefix = "heap " + toHexAddress(heapAddress, digits) + ":";
+
+    try {
+        var offsets = getHeapOffsets(pointerSize);
+        var info = classifyHeap(heapAddress, offsets);
+
+        if (info.kind === "segment_heap") {
+            return prefix + " type segment_heap (walk not implemented)";
+        }
+
+        if (info.kind !== "heap") {
+            return prefix + " type unknown" +
+                   (info.marker === null
+                       ? ""
+                       : " marker " + formatHexNumber(info.marker));
+        }
+
+        var walkOffsets = getHeapWalkOffsets(pointerSize);
+        var ctx = {
+            heap: heapAddress,
+            offsets: walkOffsets,
+            is64: pointerSize === 8,
+            format: getHeapFormat(pointerSize)
+        };
+        var encoding = readHeapEncoding(ctx);
+        var lfhKey = pointerSize === getPointerSize() ? readLfhKey() : null;
+
+        var text = prefix + " xorKey " +
+            (encoding === null ? "unreadable" : encoding.keyHex) +
+            " lfhKey " +
+            (lfhKey === null ? "unreadable" : lfhKeyText(lfhKey));
+
+        if (isProtectedHeap(heapAddress, info.kind, offsets)) {
+            text += " protected";
+        }
+
+        return text;
+    } catch (error) {
+        return prefix + " unreadable";
+    }
+}
+
+function formatHeapSegmentLine(segmentAddress, segmentBase, pointerSize,
+                               digits) {
+    var base = segmentBase;
+    var first = null;
+    var last = null;
+    var pages = null;
+
+    try {
+        var offsets = getHeapWalkOffsets(pointerSize);
+
+        if (base === null || base === undefined) {
+            base = readPointerAt(segmentAddress.add(offsets.segmentBase));
+        }
+
+        pages = readUint32(segmentAddress.add(offsets.segmentPages));
+        first = readPointerAt(segmentAddress.add(offsets.segmentFirst));
+        last = readPointerAt(segmentAddress.add(offsets.segmentLast));
+    } catch (error) {
+        // часть полей заголовка сегмента недоступна — выводим "-"
+    }
+
+    var addressText = base !== null && base !== undefined
+        ? toHexAddress(base, digits)
+        : toHexAddress(segmentAddress, digits);
+
+    return " segment " + addressText +
+           ": range " +
+           (first !== null ? toHexAddress(first, digits) : "-") + ".." +
+           (last !== null ? toHexAddress(last, digits) : "-") +
+           " pages " + (pages !== null ? pages.toString(16) : "-");
+}
+
+function findHeapEntryByAddress(heapMap, address) {
+    var allocations = heapMap.allocations;
+
+    for (var i = 0; i < allocations.length; i++) {
+        var item = allocations[i];
+
+        if (item.kind === "entry" &&
+            compareAddress(item.address, address) === 0) {
+            return item;
+        }
+    }
+
+    return null;
+}
+
+function findLfhGridForAddress(heapMap, allocation) {
+    var allocations = heapMap.allocations;
+
+    for (var i = 0; i < allocations.length; i++) {
+        var item = allocations[i];
+
+        if (item.kind !== "lfhGrid" || item.size <= 0) {
+            continue;
+        }
+
+        if (compareAddress(item.heap, allocation.heap) !== 0) {
+            continue;
+        }
+
+        if (compareAddress(allocation.address, item.address) >= 0 &&
+            compareAddress(allocation.address,
+                           item.address.add(item.size)) < 0) {
+            return item;
+        }
+    }
+
+    return null;
+}
+
+function reportHeapPathExtra(address, region, map, digits, kindInfo,
+                             heapMap, allocation) {
+    var pointerSize = kindInfo.pointerSize;
+    var heapAddress = allocation !== null ? allocation.heap : null;
+
+    if (heapAddress === null) {
+        heapAddress = parseHeapHandleFromDetail(region.detail);
+
+        if (heapAddress === null) {
+            heapAddress = region.base;
+        }
+    }
+
+    host.diagnostics.debugLog(
+        formatHeapXLine(heapAddress, pointerSize, digits), "\n");
+
+    if (allocation === null || heapMap === null) {
+        host.diagnostics.debugLog(
+            " allocation: not found in heap cache\n");
+        return;
+    }
+
+    if (allocation.kind === "virtual") {
+        host.diagnostics.debugLog(
+            " virtualBlock ", toHexAddress(allocation.address, digits),
+            ": reserve 0x", allocation.reserve.toString(16),
+            " commit 0x", allocation.commit.toString(16), "\n");
+        return;
+    }
+
+    if (allocation.kind === "lfh") {
+        var grid = findLfhGridForAddress(heapMap, allocation);
+
+        if (grid === null) {
+            host.diagnostics.debugLog(
+                " lfhSubsegment: grid not found in heap cache\n");
+            return;
+        }
+
+        var parentEntry = findHeapEntryByAddress(heapMap, grid.parent);
+
+        if (parentEntry !== null) {
+            host.diagnostics.debugLog(
+                formatHeapSegmentLine(parentEntry.segment,
+                                      parentEntry.segmentBase,
+                                      pointerSize, digits), "\n");
+        }
+
+        var blockOffset = addressDelta(grid.address, grid.parent);
+        host.diagnostics.debugLog(
+            "   lfhSubsegment ", toHexAddress(grid.parent, digits),
+            ": blockSize ", grid.step.toString(16),
+            " blockCount ", grid.count.toString(16),
+            " blockOffset ", blockOffset.toString(16), "\n");
+        host.diagnostics.debugLog(
+            "    lfhEntry ", toHexAddress(allocation.address, digits),
+            ": index ", padField(3, allocation.index),
+            " used ", padField(5, allocation.used),
+            " (", hexField(2, allocation.unused), ")",
+            allocation.busy ? " busy" : " free", "\n");
+        return;
+    }
+
+    if (allocation.kind === "entry") {
+        host.diagnostics.debugLog(
+            formatHeapSegmentLine(allocation.segment,
+                                  allocation.segmentBase,
+                                  pointerSize, digits), "\n");
+        host.diagnostics.debugLog(
+            "  entry ", toHexAddress(allocation.address, digits), ": ",
+            formatHeapEntryFields(allocation), "\n");
+        return;
+    }
+
+    host.diagnostics.debugLog(
+        " allocation: unsupported kind ", allocation.kind, "\n");
 }
 
 function formatHeapMetadataLine(heapAddress, pointerSize, digits) {
@@ -8677,9 +9441,11 @@ function reportMemoryExtra(address, region, map, digits) {
     var heapMap = heapMapCache;
     var allocation = null;
 
-    // Первой всегда идёт строка из кэша карты аллокаций, если адрес в нём
-    // есть. Если кэша ещё нет, строим его лениво только для heap-видов;
-    // для остальных регионов карту хипов не строим.
+    formatRegionDetails(address, region, map, digits);
+
+    // Кэш аллокаций нужен только heap-видам (лениво строится при
+    // отсутствии); для остальных видов используется уже готовый кэш, если
+    // он есть.
     if (heapMap !== null) {
         allocation = findHeapAllocation(heapMap, address);
     } else if (heapLike) {
@@ -8687,17 +9453,9 @@ function reportMemoryExtra(address, region, map, digits) {
         allocation = findHeapAllocation(heapMap, address);
     }
 
-    if (allocation !== null) {
-        var lines = formatHeapAllocationLines(allocation, heapMap, digits);
-
-        for (var i = 0; i < lines.length; i++) {
-            host.diagnostics.debugLog(lines[i], "\n");
-        }
-    }
-
     if (heapLike) {
-        reportHeapExtra(
-            address, region, map, digits, kindInfo, allocation);
+        reportHeapPathExtra(
+            address, region, map, digits, kindInfo, heapMap, allocation);
     } else if (baseKind === "stack") {
         reportStackExtra(address, region, map, kindInfo.pointerSize, digits);
     } else if (baseKind === "teb") {
@@ -8708,24 +9466,25 @@ function reportMemoryExtra(address, region, map, digits) {
         reportImageExtra(address, region, digits);
     } else if (baseKind === "other") {
         reportOtherExtra(address, region, digits);
-    } else if (baseKind === "free" || baseKind === "clr") {
-        // Для free дополнительной информации в памяти нет; CLR пока не
-        // разбирается.
+    } else if (baseKind === "free") {
         return;
+    } else if (baseKind === "clr") {
+        host.diagnostics.debugLog("clr    : not parsed\n");
+        reportRawBytesExtra("clr", address, digits);
     } else {
         reportUnknownExtra(address, region, map, digits, allocation);
     }
 }
 
-// Команда mm: карта памяти.
-//   mm            — перестроить кэш и напечатать число регионов;
-//   mm <address>  — регион, которому принадлежит адрес (из кэша);
-//   mm -v <address> — регион + детальная информация по виду памяти;
+// Команда mem: карта памяти.
+//   mem            — перестроить кэш и напечатать число регионов;
+//   mem <address>  — регион, которому принадлежит адрес (из кэша);
+//   mem -v <address> — регион + детальная информация по виду памяти;
 //        кэш хипов при отсутствии строится, unknown уточняется как heap;
-//   mm -v         — все регионы по одной строке (из кэша);
-//   mm -v -flt    — только регионы перечисленных kind;
-//   mm -stat      — общая статистика по памяти (из кэша);
-//   mm -f         — принудительно перестроить кэш карты хипов.
+//   mem -v         — все регионы по одной строке (из кэша);
+//   mem -v -flt    — только регионы перечисленных kind;
+//   mem -stat      — общая статистика по памяти (из кэша);
+//   mem -f         — принудительно перестроить кэш карты хипов.
 function runMemoryMap(attrs, flags) {
     var verbose = !!(flags && flags.verbose);
     var statistics = !!(flags && flags.statistics);
@@ -9004,7 +9763,7 @@ function runS(attrs, flags) {
             var kind = regionKind(address);
 
             // Без -c выравнивать нечего: печатаем kind сразу после адреса.
-            // С -c колонка kind фиксированной ширины (как в mm -v), иначе
+            // С -c колонка kind фиксированной ширины (как в mem -v), иначе
             // при разных kind (heap/stack/unknown/...) "|" и продолжения
             // команды разъезжались бы.
             column += " " + (command

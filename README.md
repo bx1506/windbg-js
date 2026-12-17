@@ -57,12 +57,14 @@ ntdll. Полезен при анализе дампов, когда симво�
 - `s` — поиск одного значения (`-w`/`-d`/`-q` — слово, dword, qword) в
   заданном диапазоне или по всей пользовательской памяти; ограничение числа
   находок `-n` и команда для каждой находки `-c`.
-- `mm` — карта памяти процесса с глобальным кэшем на скрипт:
+- `mem` — карта памяти процесса с глобальным кэшем на скрипт:
   построение/обновление карты, все регионы по одной строке, быстрый поиск
-  региона по адресу из кэша (с `-v` — ещё и аллокация из кэша хипов), общая
+  региона по адресу из кэша (с `-v` — строка региона и подробный разбор по
+  виду памяти: heap в формате `heap -x`, image с модулем/секцией/PDB/символом
+  как `ln`, stack/teb/peb с контекстом потоков, other и unknown), общая
   статистика по памяти `-stat`. Основной источник — расширение
   `dumpinfo.dll` (`!dumpinfo map` + якоря модулей/потоков/PEB); если его нет,
-  скрипт пытается загрузить `ext\<arch>\dumpinfo.dll` относительно скрипта
+  скрипт пытается загрузить `ext/<arch>/dumpinfo.dll` относительно скрипта
   (с учётом архитектуры), а при неудаче работает прежний путь через `!address`.
 - `dumpinfo` — человекочитаемый аналог `!dumpinfo` с теми же секциями
   (`info`, `process`, `threads`, `modules`, `map`, `extras`, `handles`, `all`)
@@ -221,14 +223,14 @@ heap 00000237a3470000: xorKey f6985df016f lfhKey b4a0c9fd4f67ede5
 
 - полный обход `heap` (без адреса хипа и без `-x`) собирает кэш, только
   если его ещё нет; при существующем кэше обход идёт без сохранения
-  аллокаций (обновление — через `mm -f`);
-- `mm -v <address>`, `s -v` и `s -flt ...` в режиме детальной печати/фильтрации
+  аллокаций (обновление — через `mem -f`);
+- `mem -v <address>`, `s -v` и `s -flt ...` в режиме детальной печати/фильтрации
   строят кэш, если его ещё нет (тихий `buildHeapMap`);
-- `mm -f` перестраивает кэш принудительно.
+- `mem -f` перестраивает кэш принудительно.
 
 Если кэш уже есть при построении/обновлении карты памяти, `unknown`-регионы,
 пересекающиеся с аллокациями из `heapMapCache`, помечаются как `heap`. Это
-учитывается в `mm`, `mm -v`, `mm -stat` и `s -v`. Сортировка `allocations`
+учитывается в `mem`, `mem -v`, `mem -stat` и `s -v`. Сортировка `allocations`
 ленивая: `sorted: false` после сбора, `ensureHeapMapSorted()` вызывается при
 первом поиске/применении.
 
@@ -265,7 +267,7 @@ s [-w|-d|-q] <value> [-r start end | -r start L?count] [-n count] [-flt kind[,ki
   `s` для `-w`/`-d`/`-q` `L?N` тоже считается в элементах, а не в байтах).
   Без `-r` поиск идёт по всей пользовательской памяти процесса: читаемые
   регионы берутся из глобального кэша карты памяти (строится по `!address`
-  командой `mm` или при первом обращении), проверяются только `MEM_COMMIT`
+  командой `mem` или при первом обращении), проверяются только `MEM_COMMIT`
   без `PAGE_NOACCESS`/`PAGE_GUARD`.
 - Кандидаты выровнены относительно начала диапазона с шагом ширины поиска;
   нечитаемые куски молча пропускаются. В форме `start end` последний
@@ -283,7 +285,7 @@ s [-w|-d|-q] <value> [-r start end | -r start L?count] [-n count] [-flt kind[,ki
   памяти (`heap`, `stack`, `image`, `free` и т.п.). Без `-c` вывода
   выравнивания нет: просто `адрес kind`. С `-c` колонка kind занимает
   фиксированную ширину 10 и выравнивается вправо пробелами слева, как в
-  `mm -v` (`MEMORY_MAP_KIND_WIDTH`), поэтому при разных kind разделитель
+  `mem -v` (`MEMORY_MAP_KIND_WIDTH`), поэтому при разных kind разделитель
   `|` и продолжения команды остаются в своих колонках:
   `адрес kind | вывод команды`. Кэш карты строится лениво при первой
   находке; если регион/kind не найден — печатается `-`.
@@ -303,83 +305,137 @@ dx @$scriptContents.cmd("s -d fedcba00 -n 5")
 регионов. Большие диапазоны и поиск без `-r` всегда идут по кэшу карты
 регионов.
 
-### Команда `mm`
+### Команда `mem`
 
 ```text
-mm [address] [-v] [-stat] [-flt kind[,kind]] [-f]
+mem [address] [-v] [-stat] [-flt kind[,kind]] [-f]
 ```
 
-Собирает карту памяти процесса по выводу `!address` и хранит её глобально
-на скрипт (кэш живёт до перезагрузки скрипта или до следующего вызова `mm`
-без параметров). Имя `mm` в WinDbg не занято (`.help mm` не находит команд;
+Собирает карту памяти процесса по `!dumpinfo map` (основной путь; если
+расширения нет — по выводу `!address`) и хранит её глобально на скрипт (кэш
+живёт до перезагрузки скрипта или до следующего вызова `mem` без
+параметров). Имя `mem` в WinDbg не занято (`.help mem` не находит команд;
 `m` — это Move Memory).
 
-- `mm` — перестроить карту (обновить кэш) и напечатать количество регионов:
+- `mem` — перестроить карту (обновить кэш) и напечатать количество регионов:
   `regions: 0x135 (309)`.
-- `mm <address>` — напечатать регион, содержащий адрес, одной строкой.
+- `mem <address>` — напечатать регион, содержащий адрес, одной строкой.
   Для одиночного адреса колонки не выравниваются по ширине (base/end/size/
   kind печатаются без ведущих пробелов); выравнивание есть только у списка
-  `mm -v`. Адрес принимается как hex/`0n`, с обратными кавычками, а также
+  `mem -v`. Адрес принимается как hex/`0n`, с обратными кавычками, а также
   как символ или выражение WinDbg. Если адрес не принадлежит ни одному
   региону, ничего не печатается.
-- `mm -v <address>` — для одного адреса сначала выводит строку региона из
-  кэша карты памяти (одинаково для всех видов памяти), а затем
-  структурированную детальную информацию по виду памяти. В этом режиме
-  кэш карты хипов строится, если его ещё нет, а `unknown`-регионы,
-  пересекающиеся с аллокациями, уточняются как `heap`:
-  - `heap`/`pageheap`: для LFH — `lfhEntry` → `parent` → `heap <addr>:
-    xorKey ... lfhKey ... segments ...` → регион; для обычного блока —
-    `entry` → `heap ...` → регион; для виртуального — `virtualBlock` →
-    `heap ...` → регион;
-  - `stack`: поток (`~index pid/tid`) и границы стека из TEB (`base`,
-    `limit`, `deallocation`);
-  - `teb`: поток, `self`, `peb`, `tls`, `lastError`, `stackBase`,
-    `stackLimit`, `deallocationStack`;
+- `mem -v <address>` — для одного адреса сначала выводит строку региона из
+  кэша карты памяти (одинаково для всех видов памяти), затем блок `region` с
+  дополнительными полями из `!dumpinfo map` (`alloc_base`, `alloc_protect`,
+  `flags` с расшифровкой `saved_any`/`saved_all`/`readable`), строку `saved`
+  с сохранённым диапазоном, содержащим адрес, и (для `limited`/`fallback`)
+  строку `map`. После этого выводится детальная информация по виду памяти. В
+  этом режиме кэш карты хипов строится, если его ещё нет, а
+  `unknown`-регионы, пересекающиеся с аллокациями, уточняются как `heap`:
+  - `heap`/`pageheap`/`segment_heap`: путь в том же формате, что у
+    `heap -x <address>`: `heap <addr>: xorKey ... lfhKey ... [protected]`,
+    `segment <addr>: range <first>..<last> pages <pages>`, `entry <addr>:
+    prev ... size ... flags ... used ... (unused) busy|free`; для LFH-слота
+    — `segment`, `lfhSubsegment <addr>: blockSize ... blockCount ...
+    blockOffset ...`, `lfhEntry ...`; для виртуального блока —
+    `virtualBlock <addr>: reserve 0x... commit 0x...`. Если адрес в
+    heap-регионе, но аллокация в кэше не найдена, печатается
+    `heap <addr>: ...` и `allocation: not found in heap cache`.
+    `segment_heap` без обхода — `type segment_heap (walk not implemented)`;
+  - `image`: первая строка `image <addr>: <module>!<symbol>+0x<off>` — как
+    ближайший символ/экспорт из `ln <addr>` (без символов —
+    `<module>+0x<rva> (no symbol/export)`); затем `module`, `image` (путь),
+    `range` (база..конец, размер), `rva`, `section` (имя, границы, `vsize`,
+    `raw`, `rawptr`, `chars` и права `r/w/x`), `version` (`file`/`product` +
+    `flags`/`os`/`type`/`subtype`), `pdb` (`rsds`/`nb10`, GUID, `age`,
+    `timestamp` для NB10, путь), `symbols` (symbol file), `pe` (`machine`,
+    `subsystem`, `entry`, `timestamp`, `checksum`, `source`). Без dumpinfo
+    используются `lm` + `decodePeInfo` (без версии/PDB и `rawptr`);
+  - `stack`: поток (`~index pid tid`), `stack: teb ... base ... limit ...
+    deallocation ...`, `saved` (сохранённый диапазон стека из `#THREAD`),
+    `offset` (положение адреса относительно `StackBase`) и `ctx` из `#CTX`
+    (`ip` с ближайшим символом, `sp`, `bp`, `flags`);
+  - `teb`: поток, `self`, `peb`, `tls`, `lastError`, `client` (`pid`/`tid`),
+    границы стека, `saved` (сохранённый диапазон стека потока) и `ctx`;
   - `peb`: PID, `beingDebugged`, `imageBase`, `ldr`, `processHeap`,
-    `heaps`, `apiSetMap`, версия ОС, `imagePath`/`commandLine` из
-    `ProcessParameters`;
-  - `image`: модуль, база, размер, архитектура, RVA, PE-секция с правами,
-    `machine`/`subsystem`/`timestamp`/`entry`;
-  - `other`: `KUSER_SHARED_DATA` (версия, `NtSystemRoot`, `TickCount`,
-    `SuiteMask`, `KdDebuggerEnabled`), `API_SET_NAMESPACE` (версия, размер,
-    число записей, смещения) или сырые 16 байт с ASCII;
-  - `unknown`: если кэш хипов уже есть и регион пересекается с аллокацией,
-    он уточняется как `heap`; иначе сырые 16 байт с ASCII и простой
-    эвристикой (MZ, сигнатура heap);
-  - `free` и `clr` — только строка региона; `*32`/`*64`-варианты
-    разбираются с соответствующей разрядностью.
+    `heaps`, `apiSetMap`, версия ОС, `flags` (`ntGlobalFlag`), `exe`,
+    список `heap[i]` из `#HEAP` и `params` (`imagePath`, `commandLine`,
+    `currentDir`); fallback — чтение полей PEB и `ProcessParameters`;
+  - `other`: `anchor` (если адрес совпал с якорем из dumpinfo — PEB, LDR,
+    API Set Map, куча, TEB и т.п.), `KUSER_SHARED_DATA` (версия,
+    `NtSystemRoot`, `TickCount`, `SuiteMask`, `KdDebuggerEnabled`),
+    `API_SET_NAMESPACE` (версия, размер, число записей, смещения) или сырые
+    16 байт с ASCII;
+  - `unknown`: `anchor` (если есть), при найденной в кэше аллокации — путь
+    `heap -x`, иначе сырые 16 байт с ASCII и простая эвристика (MZ,
+    сигнатура heap);
+  - `clr` — строка `clr: not parsed` и сырые 16 байт; `free` — только
+    строка региона и блок `region`; `*32`/`*64`-варианты разбираются с
+    соответствующей разрядностью.
 
-Пример для LFH:
+Примеры:
 
 ```text
- 1f0a1900000  1f0a1924000        24000       heap MEM_PRIVATE MEM_COMMIT PAGE_READWRITE [ID: 0; Handle: 000001f0a1900000; Type: Segment] yes
-lfhEntry 000001f0a19065d0: index   0 size    40 used    30 (10) busy
-parent 000001f0a1906580: prev  1cb0 size   810 flags 09 used   800 (10) busy internal
-heap 000001f0a1900000: xorKey c0111e5cf406 lfhKey bd828d715829d335 segments 2
+1f0a1900000 1f0a1924000 24000 heap MEM_PRIVATE MEM_COMMIT PAGE_READWRITE [ID: 0; Handle: 000001f0a1900000; Type: Segment] yes
+region : alloc_base 000001f0a1900000 alloc_protect 0x4 (PAGE_READWRITE) flags 0x7 (saved_any, saved_all, readable)
+saved  : 000001f0a1900000..000001f0a1924000 (+0x65d0)
+heap 000001f0a1900000: xorKey c0111e5cf406 lfhKey 5829d335
+ segment 000001f0a1900000: range 000001f0a1900740..000001f0a19ff000 pages ff
+   lfhSubsegment 000001f0a1906580: blockSize 40 blockCount 1e blockOffset 50
+    lfhEntry 000001f0a19065d0: index   0 used    30 (10) busy
 ```
-- `mm -v` — напечатать все регионы по одному в строке. `mm -v` и
-  `mm <address>` используют кэш; если кэша ещё нет, он строится один раз.
+
+```text
+7ffcbe1f1000 7ffcbe368000 177000 image MEM_IMAGE MEM_COMMIT PAGE_EXECUTE_READ [ntdll; "C:\Windows\System32\ntdll.dll"] yes
+region : alloc_base 00007ffcbe1f0000 alloc_protect 0x80 (PAGE_EXECUTE_WRITECOPY) flags 0x7 (saved_any, saved_all, readable)
+saved  : 00007ffcbe1f0000..00007ffcbe45d000 (+0x168344)
+image  00007ffcbe358344: ntdll!NtGetContextThread+0x14
+ module : ntdll
+ image  : C:\Windows\System32\ntdll.dll
+ range  : 00007ffcbe1f0000..00007ffcbe45c000 (0x26c000, 2.42 MB)
+ rva    : 0x168344
+ section: .text 00007ffcbe1f1000..00007ffcbe361000 vsize 0x16f73c raw 0x170000 rawptr 0x1000 chars 0x60000020 r-x
+ version: file 6.2.26100.10248 product 10.0.26100.10248 flags 0x0 os 0x40004 type 0x2 subtype 0x0
+ pdb    : rsds 803c635f-6be3-456c-1ff0-7a4d2e3df26e age 1 ntdll.pdb
+ symbols: ntdll.dll
+ pe     : machine 0x8664 subsystem 0x3 entry 00007ffcbe1f0000 timestamp 0x363d4cb0 checksum 0x280a70 source stream4
+```
+
+```text
+8cbdb43000 8cbdb45000 2000 teb MEM_PRIVATE MEM_COMMIT PAGE_READWRITE [~0; 477c.360c] yes
+region : alloc_base 0000008cbda00000 alloc_protect 0x4 (PAGE_READWRITE) flags 0x7 (saved_any, saved_all, readable)
+saved  : 0000008cbdb42000..0000008cbdb4b000 (+0x1000)
+teb 0000008cbdb43000: thread ~0 pid 0x477c tid 0x360c
+ teb: self 0000008cbdb43000 peb 0000008cbdb42000 tls 000001f0a1908c20 lastError 0x57
+ client: pid 0x477c tid 0x360c
+ stack: base 0000008cbde00000 limit 0000008cbddfc000 deallocation 0000008cbdc00000
+ saved: 0000008cbddfded8..0000008cbde00000 (0x2128 bytes)
+ ctx    : ip 00007ffcbe358344 (ntdll!NtGetContextThread+0x14) sp 0000008cbddfded8 bp 000001f0a31618c0 flags 0x246
+```
+- `mem -v` — напечатать все регионы по одному в строке. `mem -v` и
+  `mem <address>` используют кэш; если кэша ещё нет, он строится один раз.
   Для обновления устаревшей карты (например, в живом процессе) вызовите
-  `mm` без параметров.
-- `mm -flt kind[,kind]` — фильтр регионов по `kind` из карты памяти
-  (например, `-flt stack,heap` или `-flt unknown`): в списке `mm -v`
-  печатаются только подходящие регионы; `mm -stat` считает статистику
-  только по ним; `mm <address>`/`mm -v <address>` печатают регион, только
+  `mem` без параметров.
+- `mem -flt kind[,kind]` — фильтр регионов по `kind` из карты памяти
+  (например, `-flt stack,heap` или `-flt unknown`): в списке `mem -v`
+  печатаются только подходящие регионы; `mem -stat` считает статистику
+  только по ним; `mem <address>`/`mem -v <address>` печатают регион, только
   если его kind подходит; без `-v`/`-stat`/адреса печатается количество
   подходящих регионов. Ключ строит кэш хипов, если его нет, и уточняет
   `unknown`-регионы как `heap` до фильтрации.
-- `mm -f` — принудительно перестроить кэш карты аллокаций хипов
+- `mem -f` — принудительно перестроить кэш карты аллокаций хипов
   (`getHeapMap(true)`); после этого `unknown`-регионы уже построенной
   карты памяти, пересекающиеся с аллокациями, помечаются как `heap`.
-  В `mm -f` без других параметров карта памяти тоже перестраивается и
+  В `mem -f` без других параметров карта памяти тоже перестраивается и
   печатается `regions: ...`.
-- `mm -stat` — общая статистика по памяти из кэша: итоговая строка
+- `mem -stat` — общая статистика по памяти из кэша: итоговая строка
   `memory: regions ... size ...`, затем разбивка по `state`, `type`, `kind`,
   `protect (commit)` (только `MEM_COMMIT`) и строка `readable`. В каждой
   группе строки отсортированы по убыванию суммарного размера, счётчики и
   размеры печатаются как `0x<hex> (<dec>)`; после размера дополнительно
   выводится человекочитаемое значение одной величиной с единицей
-  (`B`/`KB`/`MB`/`GB`/`TB`/`PB`, степени 1024, до двух знаков). `mm -stat` кэш не перестраивает
+  (`B`/`KB`/`MB`/`GB`/`TB`/`PB`, степени 1024, до двух знаков). `mem -stat` кэш не перестраивает
   (как и `-v`, строит его только при отсутствии); `-stat` можно совмещать с
   `-v` (статистика печатается после регионов) и с `<address>` (после строки
   региона).
