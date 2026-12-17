@@ -207,6 +207,7 @@ heap -stat     — статистика по размерам блоков дл�
 heap -flt X [Y] — только блоки с used == X или X..Y
 heap -x <addr> — напечатать блок, которому принадлежит адрес
 heap <addr> -x <addr> — то же, но искать только в указанном хипе
+heap -r        — восстановление цепочки при повреждении (recover)
 ```
 
 ### Фильтр по размеру
@@ -297,6 +298,47 @@ LFH — ещё `lfhSubsegment` и `lfhEntry`. Соседи, информацио
 
 Ключ `xorKey` берётся из кучи найденного блока, а не из первой в списке:
 у каждого хипа он свой.
+
+### Восстановление цепочки (`-r`)
+
+Флаг `-r` (`recover`) включает эвристическое восстановление; без него
+`walkSegmentEntries` работает как раньше.
+
+- **Forward resync** (`walkSegmentEntriesRecover`, `findForwardResync`,
+  `decodeRecoverEntry`): при `broken checksum` или фатальной ошибке
+  (`cannot read`, `zero size`, `overruns segment`) размер битого блока не
+  используется. Сканирование идёт вперёд от начала проблемного блока с
+  шагом гранулы, с пропуском uncommitted-диапазонов. Кандидат принимается,
+  только если заголовок читается, `size > 0` и кратен грануле, `checksumOk`,
+  `busy && unused <= size`, `candidate + size <= last`, предыдущий блок по
+  `candidate.prev` лежит в `[anchor, candidate)`, а следующий блок валиден и
+  его `prev == candidate.size`. Первый блок после resync печатается с
+  пометкой `recovered`; пропуск отмечается `recovery: entry ... resync ->
+  ... (skipped 0x...)` и учитывается в `gaps`.
+- **Backward-проход** (`findSegmentTailEntry`, `collectBackwardEntries`):
+  если forward-проход не дошёл до `last`, ищется заголовок последнего блока
+  (`h + size == last`, `checksumOk`, предыдущий блок по `prev` валиден).
+  Затем цепочка идёт назад по `PreviousSize` с проверкой `prevHeader.size ==
+  decoded.prev`. Восстановленный хвост печатается в порядке адресов после
+  forward-префикса с пометкой `recovered`; дыра между ними отмечается
+  `recovery: gap ... not recovered`. Записи, уже обработанные forward-проходом,
+  не дублируются (`emittedKeys`).
+- **Восстановление сегментов** (`recoverHeapSegments`): при `-r`
+  `reportHeapContents` дополнительно смотрит кандидатов из карты памяти
+  (базы регионов и `AllocationBase`) и ищет `_HEAP_SEGMENT` с сигнатурой
+  `0xFFEEFFEE` и полем `Heap == heap`; проверяются `BaseAddress`,
+  `NumberOfPages`, `FirstEntry`, `LastValidEntry`. Новый сегмент печатается
+  как `recovery: segment <addr> (not in segment list)`.
+- **Интеграция**: восстановленные записи проходят через общий
+  `emitSegmentEntry` (статистика, `collector`, `-x`, `-flt`, `-stat`, `-n`,
+  LFH-обход); в строке записи и `lfhSubsegment` добавляется суффикс
+  `recovered`, в записи `heapMapCache` — `recovered: true`. Служебные строки
+  печатаются через `out.recovery` всегда (в `silent` out это no-op), в конце
+  хипа выводится `recovered: entries ..., segments ..., gaps ...` (кроме
+  режимов `-x`/`-flt`, чтобы не мешать их выводу).
+- **Ограничения**: эвристика не гарантирует восстановление при полностью
+  уничтоженных заголовках; при больших пропусках сканирование по грануле
+  может быть заметным по времени. Обычный режим без `-r` не меняется.
 
 ### Логика
 
@@ -956,20 +998,27 @@ Windows 8 он берётся из `FirstAllocationOffset` и на x86 встр�
 ## walk.js: кэш карты аллокаций хипов
 
 Отдельной команды `hm` нет. Глобальный `heapMapCache`
-(`{ heaps, allocations, problems, sorted }`) собирается лениво:
+(`{ heaps, allocations, problems, sorted, recovered }`) собирается лениво:
 
 - **Полный обход `heap`** (без адреса хипа и без `-x`, т.е. обычная ветка
   `runHeap` после ранних return-ов для `attrs.address` и `target`) собирает
-  карту, только если `heapMapCache === null`: тогда задаются `ctx.collector`
-  и `ctx.collectorGrid`, после цикла кэш пишется с `sorted: false` и
-  вызывается `applyHeapMapToMemoryMap()`. Если кэш уже есть, хуки не
-  задаются и обход идёт без сохранения (обновление — `mem -f`). Работает при
-  любых флагах (`-v`, `-flt`, `-stat`, `-n`); `heap <addr>` и `heap -x` кэш
-  не собирают.
+  карту, если `heapMapCache === null`. С `-r` дополнительно перестраивает
+  кэш, если прошлая сборка была без `-r` и с ошибками:
+  `recoverCache = recover && heapMapCache !== null &&
+  !heapMapCache.recovered && (heapMapCache.problems || 0) > 0`;
+  `collectHeapMap = heapMapCache === null || recoverCache`. Если кэш уже
+  собран с `-r` (`recovered: true`), повторно он не перестраивается.
+  Тогда задаются `ctx.collector` и `ctx.collectorGrid`, после цикла кэш
+  пишется с `sorted: false`, `recovered: !!recover` и вызывается
+  `applyHeapMapToMemoryMap()`. Если кэш уже есть и перестройка не требуется,
+  хуки не задаются и обход идёт без сохранения (обновление — `mem -f`).
+  Работает при любых флагах (`-v`, `-flt`, `-stat`, `-n`, `-r`);
+  `heap <addr>` и `heap -x` кэш не собирают.
 - **`mem -v <address>`**, **`s -v`** и **`s -flt`** — режимы, требующие
   достоверных типов: вызывают `getHeapMap(false)` (строят кэш при
-  отсутствии). `-f` у `mem` вызывает `getHeapMap(true)` и перестраивает кэш
-  принудительно.
+  отсутствии через `buildHeapMap()`, без recovery). `-f` у `mem` вызывает
+  `getHeapMap(true)` и перестраивает кэш принудительно (тоже без recovery,
+  `recovered: false`).
 - **Уточнение `unknown`**: `heapMapOverlapsRegion(heapMap, base, end)`
   двоичным поиском по отсортированным `allocations` проверяет пересечение
   региона с аллокациями; `applyHeapMapToRegions(regions)` меняет

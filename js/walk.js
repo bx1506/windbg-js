@@ -87,6 +87,11 @@
 //        Без -v печатается только количество хипов.
 //   -x <address> — напечатать блок, которому принадлежит адрес, и его предков.
 //        С адресом хипа ищет только в нём. Если адрес ничей — ничего не печатает.
+//   -r (recover) — при повреждении цепочки записей пытаться восстановить её:
+//        resync вперёд от битого/подозрительного блока, обратный проход от
+//        конца сегмента по PreviousSize, поиск потерянных сегментов по карте
+//        памяти. Восстановленные записи печатаются в общем обходе с пометкой
+//        recovered, служебные строки — recovery:.
 //
 // Карта аллокаций по всем хипам (heapMapCache) не имеет отдельной команды:
 // она собирается лениво. Полный обход команды heap (без адреса хипа и без
@@ -138,13 +143,14 @@ var commandTable = {
         run: runTree
     },
     heap: {
-        usage: 'heap [addr] [-x address] [-flt size [size]] [-stat] [-v] [-n count]',
+        usage: 'heap [addr] [-x address] [-flt size [size]] [-stat] [-v] [-n count] [-r]',
         flags: {
             '-v': 'verbose',
             '-stat': 'statistics',
             '-x': { name: 'target', parse: parseAddress },
             '-flt': { name: 'filter', parse: parseFilter, optional: true },
-            '-n': { name: 'limit', parse: parseLimit }
+            '-n': { name: 'limit', parse: parseLimit },
+            '-r': 'recover'
         },
         attrs: [
             { name: 'address', parse: parseAddress, required: false }
@@ -1482,6 +1488,8 @@ var heapWalkBaseOffsets = {
         frontEndHeapType: 0x0ea,
         totalFreeSize: 0x084,
         segmentLink: 0x010,
+        segmentSignature: 0x008,
+        segmentHeap: 0x018,
         segmentBase: 0x01c,
         segmentPages: 0x020,
         segmentFirst: 0x024,
@@ -1540,6 +1548,8 @@ var heapWalkBaseOffsets = {
         frontEndHeapType: 0x1a2,
         totalFreeSize: 0x0c0,
         segmentLink: 0x018,
+        segmentSignature: 0x010,
+        segmentHeap: 0x028,
         segmentBase: 0x030,
         segmentPages: 0x038,
         segmentFirst: 0x040,
@@ -1673,7 +1683,9 @@ function getHeapWalkOffsets(pointerSize) {
     ]);
 
     applySymbolFields(offsets, "_HEAP_SEGMENT", [
+        ["SegmentSignature", "segmentSignature"],
         ["SegmentListEntry", "segmentLink"],
+        ["Heap", "segmentHeap"],
         ["BaseAddress", "segmentBase"],
         ["NumberOfPages", "segmentPages"],
         ["FirstEntry", "segmentFirst"],
@@ -2332,6 +2344,116 @@ function printSizeStats(title, hist, out, limit) {
     }
 }
 
+// Обработка одной валидной записи сегмента: статистика, коллектор,
+// печать строки entry и вложенных LFH-блоков. notes — замечания к записи,
+// они печатаются после её строки. recovered — запись найдена восстановлением
+// цепочки после повреждения.
+function emitSegmentEntry(current, decoded, ctx, stats, base, segment,
+                         notes, recovered) {
+    var xpZone = ctx.format.lfhZone && decoded.busy
+        ? readXpLfhZone(current, decoded.size, ctx.offsets, ctx.is64)
+        : null;
+    var lfhContainer = isLfhInternalBlock(decoded, ctx.format) ||
+                       xpZone !== null;
+
+    if (decoded.busy) {
+        stats.busy++;
+        var usedSize = decoded.size - decoded.unused;
+        stats.busySize += usedSize;
+
+        if (ctx.out.statistics) {
+            bumpSize(stats.busyHist, usedSize);
+        }
+    } else {
+        stats.free++;
+        stats.freeSize += decoded.size;
+
+        if (ctx.out.statistics) {
+            bumpSize(stats.freeHist, decoded.size);
+        }
+    }
+
+    if (ctx.collector) {
+        ctx.collector({
+            kind: "entry",
+            heap: ctx.heap,
+            segment: segment,
+            segmentBase: base,
+            address: current,
+            prev: decoded.prev,
+            size: decoded.size,
+            used: decoded.busy
+                ? decoded.size - decoded.unused
+                : decoded.size,
+            unused: decoded.unused,
+            flags: decoded.flags,
+            busy: decoded.busy,
+            internal: isLfhInternalBlock(decoded, ctx.format),
+            lfhZone: xpZone !== null,
+            recovered: recovered ? true : undefined
+        });
+    }
+
+    if (recovered && ctx.recovery) {
+        ctx.recovery.entries++;
+    }
+
+    if (ctx.verbose && !ctx.out.exhausted()) {
+        var shownUsed = decoded.busy
+            ? decoded.size - decoded.unused
+            : decoded.size;
+        var insideLfh = ctx.out.target !== null &&
+                        lfhContainer &&
+                        ctx.out.contains(current, decoded.size) &&
+                        (xpZone !== null
+                            ? xpCoversTarget(xpZone, ctx.out.target)
+                            : lfhCoversTarget(current, ctx.out.target, ctx.is64));
+
+        if (!insideLfh && ctx.out.matches(shownUsed) &&
+            ctx.out.hits(current, decoded.size)) {
+            ctx.out.final(2, heapLine(2, "entry",
+                toHexAddress(current, ctx.digits),
+                "prev " + padField(5, decoded.prev) +
+                " size " + padField(5, decoded.size) +
+                " flags " + hexField(2, decoded.flags) +
+                " used " + padField(5, shownUsed) +
+                " (" + hexField(2, decoded.unused) + ")" +
+                (decoded.busy ? " busy" : " free") +
+                (xpZone !== null
+                    ? " lfhZone"
+                    : (isLfhInternalBlock(decoded, ctx.format)
+                        ? " internal" : "")) +
+                (recovered ? " recovered" : "")));
+        }
+    }
+
+    for (var ni = 0; ni < notes.length; ni++) {
+        ctx.out.error(notes[ni]);
+    }
+
+    if (lfhContainer) {
+        var previousRecovered = ctx.entryRecovered;
+        ctx.entryRecovered = recovered;
+
+        var lfhStats = xpZone !== null
+            ? walkXpLfhZone(current, decoded.size, xpZone, ctx)
+            : walkLfhSubsegment(current, decoded.size, ctx);
+
+        ctx.entryRecovered = previousRecovered;
+
+        stats.lfhBlocks += lfhStats.blocks;
+        stats.lfhBusy += lfhStats.busy;
+        stats.lfhFree += lfhStats.free;
+        stats.lfhBusySize += lfhStats.busySize;
+        stats.lfhFreeSize += lfhStats.freeSize;
+        mergeHist(stats.busyHist, lfhStats.busyHist);
+        mergeHist(stats.freeHist, lfhStats.freeHist);
+        stats.broken += lfhStats.broken;
+    }
+
+    stats.blocks++;
+}
+
 // Обход цепочки блоков одного сегмента.
 // Пишет строки "entry" и вложенные "lfhEntry", копит статистику.
 function walkSegmentEntries(segment, ranges, ctx) {
@@ -2372,6 +2494,11 @@ function walkSegmentEntries(segment, ranges, ctx) {
         // накопленное от прошлого, но строки внутри сегмента копятся.
         ctx.out.reset(1);
         ctx.out.context(1, segmentText);
+    }
+
+    if (ctx.recover) {
+        return walkSegmentEntriesRecover(
+            segment, ranges, ctx, stats, base, first, last);
     }
 
     var current = first;
@@ -2459,111 +2586,10 @@ function walkSegmentEntries(segment, ranges, ctx) {
             break;
         }
 
-        // XP/2003: LFH-зона — обычная занятая запись с сигнатурой в данных.
-        var xpZone = ctx.format.lfhZone && decoded.busy
-            ? readXpLfhZone(current, decoded.size, ctx.offsets, ctx.is64)
-            : null;
-        var lfhContainer = isLfhInternalBlock(decoded, ctx.format) ||
-                           xpZone !== null;
-
-        if (decoded.busy) {
-            stats.busy++;
-            var usedSize = decoded.size - decoded.unused;
-            stats.busySize += usedSize;
-
-            if (ctx.out.statistics) {
-                bumpSize(stats.busyHist, usedSize);
-            }
-        } else {
-            stats.free++;
-            stats.freeSize += decoded.size;
-
-            if (ctx.out.statistics) {
-                bumpSize(stats.freeHist, decoded.size);
-            }
-        }
-
-        // Сбор карты аллокаций (heapMapCache): запись обычного блока кучи.
-        if (ctx.collector) {
-            ctx.collector({
-                kind: "entry",
-                heap: ctx.heap,
-                segment: segment,
-                segmentBase: base,
-                address: current,
-                prev: decoded.prev,
-                size: decoded.size,
-                used: decoded.busy
-                    ? decoded.size - decoded.unused
-                    : decoded.size,
-                unused: decoded.unused,
-                flags: decoded.flags,
-                busy: decoded.busy,
-                internal: isLfhInternalBlock(decoded, ctx.format),
-                lfhZone: xpZone !== null
-            });
-        }
-
-        if (ctx.verbose && !ctx.out.exhausted()) {
-            // used — полезный размер, в скобках unused: по нему видно,
-            // сколько места съедено округлением.
-            var usedSize = decoded.busy
-                ? decoded.size - decoded.unused
-                : decoded.size;
-
-            // Для -x цель внутри LFH-сетки принадлежит не записи, а
-            // lfhEntry: пусть её печатает LFH-разбор, чтобы не задвоить.
-            // contains, а не hits: проверка не должна защёлкивать находку
-            // на обёртке — иначе целью станет она, а не блок внутри.
-            var insideLfh = ctx.out.target !== null &&
-                            lfhContainer &&
-                            ctx.out.contains(current, decoded.size) &&
-                            (xpZone !== null
-                                ? xpCoversTarget(xpZone, ctx.out.target)
-                                : lfhCoversTarget(current, ctx.out.target, ctx.is64));
-
-            if (!insideLfh && ctx.out.matches(usedSize) &&
-                ctx.out.hits(current, decoded.size)) {
-                ctx.out.final(2, heapLine(2, "entry",
-                    toHexAddress(current, ctx.digits),
-                    "prev " + padField(5, decoded.prev) +
-                    " size " + padField(5, decoded.size) +
-                    " flags " + hexField(2, decoded.flags) +
-                    " used " + padField(5, usedSize) +
-                    " (" + hexField(2, decoded.unused) + ")" +
-                    (decoded.busy ? " busy" : " free") +
-                    (xpZone !== null
-                        ? " lfhZone"
-                        : (isLfhInternalBlock(decoded, ctx.format) ? " internal" : ""))));
-            }
-        }
-
-        // Замечания к записи печатаются после неё самой: так видно, к какой
-        // строке они относятся. Если запись подавлена фильтром или лимитом,
-        // останутся только замечания под шапками.
-        for (var ni = 0; ni < notes.length; ni++) {
-            ctx.out.error(notes[ni]);
-        }
-
-        // LFH-аллокации лежат внутри internal-блока (Vista+) или зоны
-        // раннего LFH (XP/2003).
-        if (lfhContainer) {
-            var lfhStats = xpZone !== null
-                ? walkXpLfhZone(current, decoded.size, xpZone, ctx)
-                : walkLfhSubsegment(current, decoded.size, ctx);
-
-            stats.lfhBlocks += lfhStats.blocks;
-            stats.lfhBusy += lfhStats.busy;
-            stats.lfhFree += lfhStats.free;
-            stats.lfhBusySize += lfhStats.busySize;
-            stats.lfhFreeSize += lfhStats.freeSize;
-            mergeHist(stats.busyHist, lfhStats.busyHist);
-            mergeHist(stats.freeHist, lfhStats.freeHist);
-            stats.broken += lfhStats.broken;
-        }
+        emitSegmentEntry(
+            current, decoded, ctx, stats, base, segment, notes, false);
 
         prevSize = decoded.size;
-        stats.blocks++;
         current = next;
 
         if (stats.blocks > MAX_BLOCKS) {
@@ -2575,6 +2601,531 @@ function walkSegmentEntries(segment, ranges, ctx) {
     }
 
     return stats;
+}
+
+// ---------------------------------------------------------------------------
+// Восстановление цепочки записей повреждённого сегмента (heap -r).
+// ---------------------------------------------------------------------------
+
+// Проверяет, что по адресу лежит правдоподобный заголовок записи:
+// читается, размер ненулевой и кратен грануле, контрольная сумма верна,
+// запись не выходит за LastValidEntry и не пересекает uncommitted-диапазон.
+function decodeRecoverEntry(ctx, address, first, last, ranges) {
+    if (compareAddress(address, first) < 0 ||
+        compareAddress(address, last) >= 0) {
+        return null;
+    }
+
+    if (findUncommittedRange(ranges, address) !== null) {
+        return null;
+    }
+
+    var granularity = ctx.is64 ? 0x10 : 0x08;
+    var decoded;
+
+    try {
+        decoded = decodeHeapEntry(
+            address, ctx.encoding, ctx.is64, ctx.format);
+    } catch (error) {
+        return null;
+    }
+
+    if (!decoded || decoded.size <= 0 ||
+        (decoded.size % granularity) !== 0) {
+        return null;
+    }
+
+    if (!decoded.checksumOk) {
+        return null;
+    }
+
+    if (decoded.busy && decoded.unused > decoded.size) {
+        return null;
+    }
+
+    var next = address.add(decoded.size);
+
+    if (compareAddress(next, last) > 0) {
+        return null;
+    }
+
+    if (compareAddress(next, last) < 0 &&
+        findUncommittedRange(ranges, next) !== null) {
+        return null;
+    }
+
+    return { address: address, decoded: decoded, next: next };
+}
+
+// Ищет следующий валидный блок после anchor (подозрительного/битого блока).
+// Проверяется не только сам кандидат, но и его связь с anchor через
+// PreviousSize, а также следующий за ним блок.
+function findForwardResync(ctx, anchor, first, last, ranges) {
+    var granularity = ctx.is64 ? 0x10 : 0x08;
+    var candidate = anchor.add(granularity);
+
+    while (compareAddress(candidate, last) < 0) {
+        var gap = findUncommittedRange(ranges, candidate);
+
+        if (gap !== null) {
+            if (compareAddress(gap.end, candidate) <= 0) {
+                break;
+            }
+
+            candidate = gap.end;
+            continue;
+        }
+
+        var item = decodeRecoverEntry(ctx, candidate, first, last, ranges);
+
+        if (item !== null && item.decoded.prev > 0) {
+            var previousAddress = candidate.subtract(item.decoded.prev);
+
+            // Предыдущий блок может быть как самим anchor, так и одним из
+            // потерянных блоков внутри пропуска: важно, чтобы он не уходил
+            // до anchor и не оказывался позже кандидата.
+            if (compareAddress(previousAddress, anchor) >= 0 &&
+                compareAddress(previousAddress, candidate) < 0) {
+                if (compareAddress(item.next, last) === 0) {
+                    return item;
+                }
+
+                var nextItem = decodeRecoverEntry(
+                    ctx, item.next, first, last, ranges);
+
+                if (nextItem !== null &&
+                    nextItem.decoded.prev === item.decoded.size) {
+                    return item;
+                }
+            }
+        }
+
+        candidate = candidate.add(granularity);
+    }
+
+    return null;
+}
+
+// Ищет заголовок последнего блока сегмента, сканируя назад от LastValidEntry.
+// Для подтверждения требуется, чтобы h + Size == last и предыдущий блок
+// (по PreviousSize) тоже был валиден.
+function findSegmentTailEntry(ctx, first, last, ranges) {
+    var granularity = ctx.is64 ? 0x10 : 0x08;
+    var candidate = last.subtract(granularity);
+
+    while (compareAddress(candidate, first) >= 0) {
+        var gap = findUncommittedRange(ranges, candidate);
+
+        if (gap !== null) {
+            candidate = gap.start.subtract(granularity);
+            continue;
+        }
+
+        var item = decodeRecoverEntry(ctx, candidate, first, last, ranges);
+
+        if (item !== null && compareAddress(item.next, last) === 0) {
+            if (compareAddress(candidate, first) === 0) {
+                return item;
+            }
+
+            if (item.decoded.prev > 0) {
+                var previousAddress = candidate.subtract(item.decoded.prev);
+
+                if (compareAddress(previousAddress, first) >= 0) {
+                    var previous = decodeRecoverEntry(
+                        ctx, previousAddress, first, last, ranges);
+
+                    if (previous !== null &&
+                        previous.decoded.size === item.decoded.prev &&
+                        compareAddress(previous.next, candidate) === 0) {
+                        return item;
+                    }
+                }
+            }
+        }
+
+        candidate = candidate.subtract(granularity);
+    }
+
+    return null;
+}
+
+// Собирает цепочку блоков назад от найденного последнего блока по PreviousSize.
+function collectBackwardEntries(ctx, first, last, ranges, tail) {
+    var list = [tail];
+    var seen = new Set();
+    seen.add(addressKey(tail.address));
+
+    var current = tail;
+
+    while (compareAddress(current.address, first) > 0 &&
+           list.length <= MAX_BLOCKS) {
+        if (current.decoded.prev <= 0) {
+            break;
+        }
+
+        var previousAddress = current.address.subtract(current.decoded.prev);
+
+        if (compareAddress(previousAddress, first) < 0) {
+            break;
+        }
+
+        var previous = decodeRecoverEntry(
+            ctx, previousAddress, first, last, ranges);
+
+        if (previous === null ||
+            previous.decoded.size !== current.decoded.prev ||
+            compareAddress(previous.next, current.address) !== 0) {
+            break;
+        }
+
+        var key = addressKey(previous.address);
+
+        if (seen.has(key)) {
+            break;
+        }
+
+        seen.add(key);
+        list.push(previous);
+        current = previous;
+    }
+
+    list.reverse();
+    return list;
+}
+
+// Обход сегмента в режиме -r: обычный forward-проход с resync после
+// подозрительных/битых заголовков, затем при необходимости backward-проход
+// от конца сегмента и слияние результатов.
+function walkSegmentEntriesRecover(segment, ranges, ctx, stats, base,
+                                   first, last) {
+    var emittedKeys = new Set();
+    var lastForwardEnd = null;
+    var current = first;
+    var prevSize = -1;
+    var seen = new Set();
+    var pendingRecovered = false;
+
+    function emit(currentAddress, decoded, notes, recovered) {
+        emittedKeys.add(addressKey(currentAddress));
+        emitSegmentEntry(
+            currentAddress, decoded, ctx, stats, base, segment,
+            notes, recovered);
+    }
+
+    while (compareAddress(current, last) < 0) {
+        var key = addressKey(current);
+
+        if (seen.has(key)) {
+            ctx.out.error("  entry " + toHexAddress(current, ctx.digits) +
+                        ": loop detected");
+            stats.broken++;
+            break;
+        }
+
+        seen.add(key);
+
+        var gap = findUncommittedRange(ranges, current);
+
+        if (gap !== null) {
+            if (ctx.verbose) {
+                ctx.out.info(2, heapLine(2, "uncommitted",
+                    toHexAddress(current, ctx.digits) +
+                    ".." + toHexAddress(gap.end, ctx.digits),
+                    "0x" + gap.size.toString(16) + " bytes"));
+            }
+
+            current = gap.end;
+            prevSize = -1;
+            continue;
+        }
+
+        var decoded = null;
+        var failure = null;
+        var notes = [];
+
+        try {
+            decoded = decodeHeapEntry(
+                current, ctx.encoding, ctx.is64, ctx.format);
+        } catch (error) {
+            failure = "cannot read";
+        }
+
+        if (failure === null && decoded.size === 0) {
+            failure = "zero size";
+        }
+
+        var next = null;
+
+        if (failure === null) {
+            next = current.add(decoded.size);
+
+            if (compareAddress(next, last) > 0) {
+                failure = "overruns segment by 0x" +
+                          next.subtract(last).toString(16);
+            }
+        }
+
+        if (failure === null && !decoded.checksumOk) {
+            notes.push("  entry " + toHexAddress(current, ctx.digits) +
+                       ": broken checksum, expected " +
+                       hexField(2, decoded.checksum) +
+                       ", actual " + hexField(2, decoded.tag) +
+                       ", diff " +
+                       hexField(2, decoded.checksum ^ decoded.tag) +
+                       ", size=0x" + decoded.size.toString(16) +
+                       " flags " + decoded.flags.toString(16));
+            stats.broken++;
+            // Размеру записи с битой контрольной суммой доверять нельзя:
+            // ищем следующий блок сканированием от её начала.
+            failure = "broken checksum";
+        }
+
+        if (failure !== null) {
+            if (failure === "cannot read") {
+                ctx.out.error("  entry " + toHexAddress(current, ctx.digits) +
+                            ": cannot read");
+                stats.broken++;
+            } else if (failure === "zero size") {
+                ctx.out.error("  entry " + toHexAddress(current, ctx.digits) +
+                            ": zero size");
+                stats.broken++;
+            } else if (failure !== "broken checksum") {
+                ctx.out.error("  entry " + toHexAddress(current, ctx.digits) +
+                            ": " + failure);
+                stats.broken++;
+            } else {
+                for (var nn = 0; nn < notes.length; nn++) {
+                    ctx.out.error(notes[nn]);
+                }
+            }
+
+            var resync = findForwardResync(
+                ctx, current, first, last, ranges);
+
+            if (resync !== null) {
+                ctx.out.recovery(
+                    "recovery: entry " + toHexAddress(current, ctx.digits) +
+                    " (" + failure + "), resync -> " +
+                    toHexAddress(resync.address, ctx.digits) +
+                    " (skipped 0x" +
+                    addressDelta(resync.address, current).toString(16) +
+                    ")");
+                if (ctx.recovery) {
+                    ctx.recovery.gaps++;
+                }
+                current = resync.address;
+                prevSize = -1;
+                pendingRecovered = true;
+                continue;
+            }
+
+            ctx.out.recovery(
+                "recovery: entry " + toHexAddress(current, ctx.digits) +
+                " (" + failure + "), no valid entry ahead");
+            break;
+        }
+
+        if (prevSize >= 0 && decoded.prev !== prevSize) {
+            notes.push("  entry " + toHexAddress(current, ctx.digits) +
+                       ": broken prev 0x" + decoded.prev.toString(16) +
+                       ", expected 0x" + prevSize.toString(16));
+            stats.broken++;
+        }
+
+        var entryRecovered = pendingRecovered;
+        pendingRecovered = false;
+        emit(current, decoded, notes, entryRecovered);
+        lastForwardEnd = next;
+        prevSize = decoded.size;
+        current = next;
+
+        if (stats.blocks > MAX_BLOCKS) {
+            ctx.out.error("  entry " + toHexAddress(current, ctx.digits) +
+                        ": too many blocks, stop");
+            stats.broken++;
+            break;
+        }
+    }
+
+    if (compareAddress(current, last) >= 0) {
+        return stats;
+    }
+
+    // Forward-проход не дошёл до конца — пробуем восстановить хвост сегмента
+    // обратным проходом от LastValidEntry по PreviousSize.
+    var tail = findSegmentTailEntry(ctx, first, last, ranges);
+
+    if (tail === null) {
+        ctx.out.recovery(
+            "recovery: cannot locate tail of segment " +
+            toHexAddress(base, ctx.digits));
+        if (ctx.recovery) {
+            ctx.recovery.gaps++;
+        }
+        return stats;
+    }
+
+    var backward = collectBackwardEntries(ctx, first, last, ranges, tail);
+    var toEmit = [];
+
+    for (var bi = 0; bi < backward.length; bi++) {
+        var item = backward[bi];
+
+        if (!emittedKeys.has(addressKey(item.address))) {
+            toEmit.push(item);
+        }
+    }
+
+    if (toEmit.length === 0) {
+        return stats;
+    }
+
+    var firstBackward = toEmit[0].address;
+
+    if (lastForwardEnd !== null &&
+        compareAddress(firstBackward, lastForwardEnd) > 0) {
+        ctx.out.recovery(
+            "recovery: gap " + toHexAddress(lastForwardEnd, ctx.digits) +
+            ".." + toHexAddress(firstBackward, ctx.digits) +
+            " (0x" + addressDelta(firstBackward, lastForwardEnd).toString(16) +
+            " bytes) not recovered");
+        if (ctx.recovery) {
+            ctx.recovery.gaps++;
+        }
+    }
+
+    ctx.out.recovery(
+        "recovery: segment " + toHexAddress(base, ctx.digits) +
+        " tail recovered backward from " +
+        toHexAddress(last, ctx.digits) + " to " +
+        toHexAddress(firstBackward, ctx.digits));
+
+    for (var ei = 0; ei < toEmit.length; ei++) {
+        if (stats.blocks > MAX_BLOCKS) {
+            break;
+        }
+
+        emit(toEmit[ei].address, toEmit[ei].decoded, [], true);
+    }
+
+    return stats;
+}
+
+// Восстановление потерянных сегментов кучи: ищем в карте памяти кандидатов
+// с сигнатурой _HEAP_SEGMENT, у которых поле Heap указывает на этот heap.
+function recoverHeapSegments(heap, existing, ctx) {
+    var offsets = ctx.offsets;
+    var found = [];
+    var known = new Set();
+    var candidates = [];
+    var candidateKeys = new Set();
+
+    for (var si = 0; si < existing.length; si++) {
+        known.add(addressKey(existing[si]));
+
+        try {
+            var existingBase = readPointerAt(
+                existing[si].add(offsets.segmentBase));
+            known.add(addressKey(existingBase));
+        } catch (error) {
+            // нечитаемый существующий сегмент — просто пропускаем
+        }
+    }
+
+    function addCandidate(address) {
+        if (address === null || address === undefined ||
+            isNullAddress(address)) {
+            return;
+        }
+
+        var key = addressKey(address);
+
+        if (!candidateKeys.has(key)) {
+            candidateKeys.add(key);
+            candidates.push(address);
+        }
+    }
+
+    try {
+        var map = getMemoryMap(false);
+
+        for (var ri = 0; ri < map.regions.length; ri++) {
+            var region = map.regions[ri];
+            addCandidate(region.base);
+
+            if (region.allocBase !== undefined && region.allocBase !== null) {
+                addCandidate(region.allocBase);
+            }
+        }
+    } catch (error) {
+        // карты нет — обходим только сегменты из списка
+        return found;
+    }
+
+    for (var ci = 0; ci < candidates.length; ci++) {
+        var candidate = candidates[ci];
+
+        if (known.has(addressKey(candidate))) {
+            continue;
+        }
+
+        try {
+            if (readUint32(candidate.add(offsets.segmentSignature)) !==
+                HEAP_MARKER) {
+                continue;
+            }
+
+            var owner = readPointerAt(candidate.add(offsets.segmentHeap));
+
+            if (compareAddress(owner, heap) !== 0) {
+                continue;
+            }
+
+            var base = readPointerAt(candidate.add(offsets.segmentBase));
+            var pages = readUint32(candidate.add(offsets.segmentPages));
+            var first = readPointerAt(candidate.add(offsets.segmentFirst));
+            var last = readPointerAt(candidate.add(offsets.segmentLast));
+
+            if (isNullAddress(base) || pages === 0 || pages > 0x40000) {
+                continue;
+            }
+
+            var span = pages * 0x1000;
+
+            if (compareAddress(first, base) < 0 ||
+                compareAddress(last, first) <= 0 ||
+                compareAddress(last, base.add(span)) > 0) {
+                continue;
+            }
+
+            if (compareAddress(candidate, base) !== 0 &&
+                (compareAddress(candidate, base) < 0 ||
+                 compareAddress(candidate, last) > 0)) {
+                continue;
+            }
+
+            if (known.has(addressKey(base))) {
+                continue;
+            }
+
+            known.add(addressKey(candidate));
+            known.add(addressKey(base));
+            found.push(candidate);
+
+            ctx.out.recovery(
+                "recovery: segment " + toHexAddress(base, ctx.digits) +
+                " (not in segment list)");
+
+            if (ctx.recovery) {
+                ctx.recovery.segments++;
+            }
+        } catch (error) {
+            // кандидат не читается — пропускаем
+        }
+    }
+
+    return found;
 }
 
 // Адрес в hex с ведущими нулями по разрядности.
@@ -3526,7 +4077,8 @@ function walkLfhSubsegment(block, blockSize, ctx) {
             toHexAddress(block, ctx.digits),
             "blockSize " + step.toString(16) +
             " blockCount " + count.toString(16) +
-            " blockOffset " + headerOffset.toString(16)));
+            " blockOffset " + headerOffset.toString(16) +
+            (ctx.entryRecovered ? " recovered" : "")));
     }
 
     // Сверка связанных полей UDH и дескриптора: ntdll ведёт их согласованно.
@@ -3785,7 +4337,8 @@ function walkXpLfhZone(entry, blockSize, zone, ctx) {
             toHexAddress(entry, ctx.digits),
             "blockSize " + zone.step.toString(16) +
             " blockCount " + zone.count.toString(16) +
-            " blockOffset " + headerOffset.toString(16)));
+            " blockOffset " + headerOffset.toString(16) +
+            (ctx.entryRecovered ? " recovered" : "")));
     }
 
     function partsText(parts) {
@@ -4012,6 +4565,10 @@ function checkVirtualBlock(node, commitSize, ctx) {
 // в вывод.
 function reportHeapContents(heap, kind, ctx) {
     ctx.heap = heap;
+    ctx.entryRecovered = false;
+    ctx.recovery = ctx.recover
+        ? { entries: 0, segments: 0, gaps: 0 }
+        : null;
 
     // xorKey и lfhKey печатаются в строке кучи: отдельные строки на каждое
     // значение раздували вывод, а оба поля относятся к куче целиком.
@@ -4074,6 +4631,14 @@ function reportHeapContents(heap, kind, ctx) {
         ctx.out.error(heapLine(1, "segments", "",
             "cannot read segment list: " + error.message));
         return { problems: 1 };
+    }
+
+    if (ctx.recover) {
+        var recoveredSegments = recoverHeapSegments(heap, segments, ctx);
+
+        for (var rs = 0; rs < recoveredSegments.length; rs++) {
+            segments.push(recoveredSegments[rs]);
+        }
     }
 
     var total = { blocks: 0, busy: 0, free: 0, broken: 0,
@@ -4199,6 +4764,16 @@ function reportHeapContents(heap, kind, ctx) {
     if (ctx.out.statistics) {
         printSizeStats(" total busy: ", total.busyHist, ctx.out, ctx.out.limit);
         printSizeStats(" total free: ", total.freeHist, ctx.out, ctx.out.limit);
+    }
+
+    if (ctx.recover && ctx.recovery &&
+        ctx.out.target === null && ctx.out.filter === null &&
+        (ctx.recovery.entries > 0 || ctx.recovery.segments > 0 ||
+         ctx.recovery.gaps > 0)) {
+        ctx.out.recovery(
+            "recovered: entries " + formatCount(ctx.recovery.entries) +
+            ", segments " + formatCount(ctx.recovery.segments) +
+            ", gaps " + formatCount(ctx.recovery.gaps));
     }
 
     return { problems: total.broken };
@@ -4340,6 +4915,7 @@ function runHeap(attrs, flags) {
     var limit = flags && flags.limit !== undefined ? flags.limit : null;
     var target = flags && flags.target !== undefined ? flags.target : null;
     var filter = flags && flags.filter !== undefined ? flags.filter : null;
+    var recover = !!(flags && flags.recover);
 
     // Фильтр по размеру подразумевает подробный обход: иначе печатать нечего.
     if (filter !== null) {
@@ -4522,6 +5098,12 @@ function runHeap(attrs, flags) {
             out.flush();
             host.diagnostics.debugLog(text, "\n");
         },
+        // Сообщения режима -r о восстановлении/дырах: печатаются в любом
+        // режиме, как и ошибки.
+        recovery: function (text) {
+            out.flush();
+            host.diagnostics.debugLog(text, "\n");
+        },
         // Печать всего накопленного и очистка списка.
         flush: function () {
             for (var i = 0; i < out.pending.length; i++) {
@@ -4546,7 +5128,8 @@ function runHeap(attrs, flags) {
         verbose: verbose,
         heap: null,
         encoding: null,
-        lfhKey: null
+        lfhKey: null,
+        recover: recover
     };
 
     var pebOffsets = getHeapOffsets(pointerSize);
@@ -4645,10 +5228,13 @@ function runHeap(attrs, flags) {
 
     var walked = 0;
 
-    // Полный обход собирает карту аллокаций только если кэша ещё нет;
-    // при существующем кэше обход идёт без collector-хуков (обновление —
-    // через mem -f).
-    var collectHeapMap = heapMapCache === null;
+    // Полный обход собирает карту аллокаций, если кэша ещё нет. С -r
+    // перестраиваем кэш, только если прошлая сборка была без -r и с
+    // ошибками; если кэш уже собирался с -r, повторно его не трогаем.
+    var recoverCache = recover && heapMapCache !== null &&
+                       !heapMapCache.recovered &&
+                       (heapMapCache.problems || 0) > 0;
+    var collectHeapMap = heapMapCache === null || recoverCache;
     var collectedAllocations = collectHeapMap ? [] : null;
 
     if (collectHeapMap) {
@@ -4713,7 +5299,8 @@ function runHeap(attrs, flags) {
             heaps: collected.heaps,
             allocations: collectedAllocations,
             problems: totalProblems,
-            sorted: false
+            sorted: false,
+            recovered: !!recover
         };
         applyHeapMapToMemoryMap();
     }
@@ -4817,6 +5404,7 @@ function createSilentHeapOut() {
         final: function () {},
         info: function () {},
         error: function () {},
+        recovery: function () {},
         flush: function () {}
     };
 }
@@ -4838,6 +5426,7 @@ function buildHeapMap() {
         format: getHeapFormat(pointerSize),
         out: out,
         verbose: false,
+        recover: false,
         heap: null,
         encoding: null,
         lfhKey: null,
@@ -4878,7 +5467,8 @@ function buildHeapMap() {
         heaps: heaps,
         allocations: allocations,
         problems: totalProblems,
-        sorted: false
+        sorted: false,
+        recovered: false
     };
 }
 
