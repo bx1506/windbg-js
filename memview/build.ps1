@@ -7,7 +7,8 @@ $pkg = Get-AppxPackage Microsoft.WinDbg | Sort-Object Version -Descending | Sele
 if (-not $pkg) { throw 'Пакет Microsoft.WinDbg не найден.' }
 $dir = $pkg.InstallLocation
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$outDir = Join-Path $root 'build'
+$repo = Split-Path -Parent $root
+$outDir = Join-Path $repo '.tmp\memview'
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
 $csc = Get-ChildItem 'C:\Program Files\dotnet\sdk' -Directory |
@@ -29,7 +30,7 @@ $refNames = @(
 )
 
 $argsList = @(
-    '-nologo', '-target:library', '-langversion:9.0', '-nostdlib+', '-noconfig',
+    '-nologo', '-target:library', '-langversion:9.0', '-nostdlib+', '-noconfig', '-optimize+',
     '-nowarn:1701,1702,0649', '-codepage:65001',
     "-out:$outDir\WinDbgMemViewer.dll"
 )
@@ -44,4 +45,8 @@ foreach ($source in Get-ChildItem (Join-Path $root 'src') -Filter '*.cs' | Sort-
 
 & dotnet exec $csc @argsList
 if ($LASTEXITCODE -ne 0) { throw "Ошибка компиляции csc, код выхода $LASTEXITCODE" }
+$binDir = Join-Path $root 'bin'
+New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+Copy-Item (Join-Path $outDir 'WinDbgMemViewer.dll') (Join-Path $binDir 'WinDbgMemViewer.dll') -Force
 Write-Host "Собрано: $outDir\WinDbgMemViewer.dll"
+Write-Host "Скопировано: $binDir\WinDbgMemViewer.dll"

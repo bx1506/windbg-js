@@ -119,6 +119,11 @@ for arguments»), значит запущен exe, собранный до эт�
 test/
   src/
     main.cpp
+  assets/
+    dump.7z
+  bin/
+    x64/test.exe
+    x86/test.exe
   test.vcxproj
   test.vcxproj.filters
   build-w64devkit.cmd
@@ -128,6 +133,9 @@ test/
     c_cpp_properties.json
     extensions.json
 ```
+
+Сборка идёт только в `Release` и складывается в `.tmp\test\<arch>\`
+(игнорируется git); готовые бинари копируются в `bin\<arch>\test.exe`.
 
 ## Тулчейн
 
@@ -144,35 +152,36 @@ test/
 ### MSVC
 
 Откройте папку `test` в VS Code и нажмите `Ctrl+Shift+B`
-(задача по умолчанию — **build (Debug x64)**).
+(задача по умолчанию — **build (Release x64)**).
 
 Доступные задачи (`Terminal → Run Build Task`):
 
-- `build (Debug x64)`
 - `build (Release x64)`
-- `build (Debug x86)`
 - `build (Release x86)`
-- `rebuild (Debug x64)`
-- `rebuild (Debug x86)`
-- `clean (Debug x64)`
-- `clean (Debug x86)`
+- `rebuild (Release x64)`
+- `rebuild (Release x86)`
+- `clean (Release x64)`
+- `clean (Release x86)`
 
 Сборка из терминала:
 
 ```powershell
 & "C:\Program Files (x86)\Microsoft Visual Studio\2019\Community\MSBuild\Current\Bin\MSBuild.exe" `
-  .\test.vcxproj /p:Configuration=Debug /p:Platform=x64 /m
+  .\test.vcxproj /p:Configuration=Release /p:Platform=x64 /m
 ```
 
 Для x86 замените `Platform=x64` на `Platform=Win32`.
 
-Если открыт дамп, использующий тот же `.pdb`, сборка в `build\` упадёт с
+Результат MSVC-сборки — `.tmp\test\x64\test.exe` (или `.tmp\test\x86\test.exe`)
+и копия `bin\x64\test.exe` (или `bin\x86\test.exe`).
+
+Если открыт дамп, использующий тот же `.pdb`, сборка в `.tmp\test\` упадёт с
 `LNK1201`. В этом случае собирайте в отдельный каталог:
 
 ```powershell
 & "C:\Program Files (x86)\Microsoft Visual Studio\2019\Community\MSBuild\Current\Bin\MSBuild.exe" `
-  .\test.vcxproj /p:Configuration=Debug /p:Platform=x64 `
-  /p:OutDir=.\build_sig\x64\Debug\ /p:IntDir=.\build_sig\obj\x64\Debug\ /m
+  .\test.vcxproj /p:Configuration=Release /p:Platform=x64 `
+  /p:OutDir=.\build_sig\x64\ /p:IntDir=.\build_sig\obj\x64\ /m
 ```
 
 ### w64devkit (MinGW-w64)
@@ -219,29 +228,25 @@ i686-w64-mingw32-g++ --version
 
 В VS Code (`Terminal → Run Build Task`) добавлены задачи:
 
-- `build w64devkit (Debug x64)`
 - `build w64devkit (Release x64)`
-- `build w64devkit (Debug x86)`
 - `build w64devkit (Release x86)`
 
 Они запускают `build-w64devkit.cmd` по относительному пути из корня проекта.
-Скрипт сам создаёт каталог, берёт `src\main.cpp` и кладёт `test.exe` в
-`build\w64devkit\<архитектура>\<конфигурация>`, а компилятор вызывает по
-имени из `Path`.
+Скрипт сам создаёт каталоги, берёт `src\main.cpp` и кладёт `test.exe` в
+`..\.tmp\test\<архитектура>\`, а копию — в `bin\<архитектура>\test.exe`;
+компилятор вызывается по имени из `Path`.
 
 Из терминала:
 
 ```powershell
-.\build-w64devkit.cmd x64 Debug
-.\build-w64devkit.cmd x86 Release
+.\build-w64devkit.cmd x64
+.\build-w64devkit.cmd x86
 ```
 
 Результат:
 
-- `build\w64devkit\x64\Debug\test.exe`
-- `build\w64devkit\x64\Release\test.exe`
-- `build\w64devkit\x86\Debug\test.exe`
-- `build\w64devkit\x86\Release\test.exe`
+- `.tmp\test\x64\test.exe` и `bin\x64\test.exe`
+- `.tmp\test\x86\test.exe` и `bin\x86\test.exe`
 
 Скрипт всегда собирает переносимый бинарь под XP:
 
@@ -257,7 +262,7 @@ i686-w64-mingw32-g++ --version
 Проверить, что рантайм действительно статический:
 
 ```powershell
-objdump -p .\build\w64devkit\x86\Release\test.exe |
+objdump -p .\bin\x86\test.exe |
     Select-String 'DLL Name'
 ```
 
@@ -275,8 +280,7 @@ objdump -p .\build\w64devkit\x86\Release\test.exe |
 
 Другие особенности:
 
-- PDB не создаётся: в `Debug` отладочная информация лежит в exe в формате
-  DWARF.
+- PDB не создаётся (отладочная информация в exe не встраивается).
 - `std::list` и `std::map` используют раскладку libstdc++, а не MSVC,
   поэтому команды `list`/`tree` из `js/walk.js` на таких дампах не
   рассчитаны. Разбор куч (`heap`) от компилятора не зависит.
@@ -286,18 +290,14 @@ objdump -p .\build\w64devkit\x86\Release\test.exe |
 
 ## Запуск и отладка
 
-- `F5` → выбор конфигурации **Debug test (x64)** или **Debug test (x86)**
+- `F5` → выбор конфигурации **Release test (x64)** или **Release test (x86)**
   (используются MSVC-сборки из `launch.json`).
 - Готовые MSVC-бинарники:
-  - `build\x64\Debug\test.exe`
-  - `build\x64\Release\test.exe`
-  - `build\Win32\Debug\test.exe`
-  - `build\Win32\Release\test.exe`
+  - `.tmp\test\x64\test.exe` (копия — `bin\x64\test.exe`)
+  - `.tmp\test\x86\test.exe` (копия — `bin\x86\test.exe`)
 - Готовые w64devkit-бинарники (запуск из терминала):
-  - `build\w64devkit\x64\Debug\test.exe`
-  - `build\w64devkit\x64\Release\test.exe`
-  - `build\w64devkit\x86\Debug\test.exe`
-  - `build\w64devkit\x86\Release\test.exe`
+  - `.tmp\test\x64\test.exe` (копия — `bin\x64\test.exe`)
+  - `.tmp\test\x86\test.exe` (копия — `bin\x86\test.exe`)
 
 Дамп создаётся в рабочей папке процесса. При запуске из VS Code это корень
 проекта (`${workspaceFolder}`), при запуске из терминала — каталог, где

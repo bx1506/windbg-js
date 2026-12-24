@@ -1164,7 +1164,7 @@ unknown/heap выводятся без ошибок, x86-смещения TEB/PE
 
 - Основной источник карты памяти, модулей и якорей — расширение
   `ext\<arch>\dumpinfo.dll` (команда `!dumpinfo`, протокол и поля —
-  `docs/dumpinfo.md`). Старые механизмы (`!address`, `lm`, чтение PEB/TEB
+  `dumpinfo/doc/dumpinfo.md`). Старые механизмы (`!address`, `lm`, чтение PEB/TEB
   через `host.memory`) остаются fallback-путями.
 - `queryDumpInfo(sections)` выполняет `!dumpinfo <sections>` и разбирает
   строки `#...` в `dumpInfoCache`. Успех — есть `#DUMPINFO` версии 1 и `#END`

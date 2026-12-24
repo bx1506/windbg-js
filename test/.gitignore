@@ -2,7 +2,6 @@
 build/
 build_sig/
 out/
-bin/
 
 # MSVC / linker artifacts
 *.obj
@@ -29,3 +28,7 @@ compile_commands.json
 # VS Code / IDE
 .vs/
 *.user
+
+# Готовые бинари в bin/ хранятся в репозитории
+!bin/
+!bin/**

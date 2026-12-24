@@ -7,7 +7,6 @@ opencode.json
 # Сборка
 build/
 out/
-bin/
 *.obj
 *.o
 *.exe
@@ -27,3 +26,7 @@ bin/
 # VS Code / IDE
 .vs/
 *.user
+
+# Готовые бинари в bin/ хранятся в репозитории
+!**/bin/
+!**/bin/**

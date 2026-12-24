@@ -2,23 +2,6 @@
   "version": "2.0.0",
   "tasks": [
     {
-      "label": "build (Debug x64)",
-      "type": "shell",
-      "command": "C:\\Program Files (x86)\\Microsoft Visual Studio\\2019\\Community\\MSBuild\\Current\\Bin\\MSBuild.exe",
-      "args": [
-        "${workspaceFolder}\\test.vcxproj",
-        "/p:Configuration=Debug",
-        "/p:Platform=x64",
-        "/m",
-        "/v:minimal"
-      ],
-      "group": {
-        "kind": "build",
-        "isDefault": true
-      },
-      "problemMatcher": ["$msCompile"]
-    },
-    {
       "label": "build (Release x64)",
       "type": "shell",
       "command": "C:\\Program Files (x86)\\Microsoft Visual Studio\\2019\\Community\\MSBuild\\Current\\Bin\\MSBuild.exe",
@@ -29,22 +12,13 @@
         "/m",
         "/v:minimal"
       ],
-      "group": "build",
-      "problemMatcher": ["$msCompile"]
-    },
-    {
-      "label": "build (Debug x86)",
-      "type": "shell",
-      "command": "C:\\Program Files (x86)\\Microsoft Visual Studio\\2019\\Community\\MSBuild\\Current\\Bin\\MSBuild.exe",
-      "args": [
-        "${workspaceFolder}\\test.vcxproj",
-        "/p:Configuration=Debug",
-        "/p:Platform=Win32",
-        "/m",
-        "/v:minimal"
+      "problemMatcher": [
+        "$msCompile"
       ],
-      "group": "build",
-      "problemMatcher": ["$msCompile"]
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      }
     },
     {
       "label": "build (Release x86)",
@@ -57,106 +31,102 @@
         "/m",
         "/v:minimal"
       ],
-      "group": "build",
-      "problemMatcher": ["$msCompile"]
+      "problemMatcher": [
+        "$msCompile"
+      ],
+      "group": "build"
     },
     {
-      "label": "rebuild (Debug x64)",
+      "label": "rebuild (Release x64)",
       "type": "shell",
       "command": "C:\\Program Files (x86)\\Microsoft Visual Studio\\2019\\Community\\MSBuild\\Current\\Bin\\MSBuild.exe",
       "args": [
         "${workspaceFolder}\\test.vcxproj",
         "/t:Rebuild",
-        "/p:Configuration=Debug",
+        "/p:Configuration=Release",
         "/p:Platform=x64",
         "/m",
         "/v:minimal"
       ],
-      "problemMatcher": ["$msCompile"]
+      "problemMatcher": [
+        "$msCompile"
+      ]
     },
     {
-      "label": "rebuild (Debug x86)",
+      "label": "rebuild (Release x86)",
       "type": "shell",
       "command": "C:\\Program Files (x86)\\Microsoft Visual Studio\\2019\\Community\\MSBuild\\Current\\Bin\\MSBuild.exe",
       "args": [
         "${workspaceFolder}\\test.vcxproj",
         "/t:Rebuild",
-        "/p:Configuration=Debug",
+        "/p:Configuration=Release",
         "/p:Platform=Win32",
         "/m",
         "/v:minimal"
       ],
-      "problemMatcher": ["$msCompile"]
+      "problemMatcher": [
+        "$msCompile"
+      ]
     },
     {
-      "label": "clean (Debug x64)",
+      "label": "clean (Release x64)",
       "type": "shell",
       "command": "C:\\Program Files (x86)\\Microsoft Visual Studio\\2019\\Community\\MSBuild\\Current\\Bin\\MSBuild.exe",
       "args": [
         "${workspaceFolder}\\test.vcxproj",
         "/t:Clean",
-        "/p:Configuration=Debug",
+        "/p:Configuration=Release",
         "/p:Platform=x64",
         "/v:minimal"
       ],
-      "problemMatcher": ["$msCompile"]
+      "problemMatcher": [
+        "$msCompile"
+      ]
     },
     {
-      "label": "clean (Debug x86)",
+      "label": "clean (Release x86)",
       "type": "shell",
       "command": "C:\\Program Files (x86)\\Microsoft Visual Studio\\2019\\Community\\MSBuild\\Current\\Bin\\MSBuild.exe",
       "args": [
         "${workspaceFolder}\\test.vcxproj",
         "/t:Clean",
-        "/p:Configuration=Debug",
+        "/p:Configuration=Release",
         "/p:Platform=Win32",
         "/v:minimal"
       ],
-      "problemMatcher": ["$msCompile"]
-    },
-    {
-      "label": "build w64devkit (Debug x64)",
-      "type": "shell",
-      "command": ".\\build-w64devkit.cmd",
-      "args": ["x64", "Debug"],
-      "options": {
-        "cwd": "${workspaceFolder}"
-      },
-      "group": "build",
-      "problemMatcher": ["$gcc"]
+      "problemMatcher": [
+        "$msCompile"
+      ]
     },
     {
       "label": "build w64devkit (Release x64)",
       "type": "shell",
       "command": ".\\build-w64devkit.cmd",
-      "args": ["x64", "Release"],
+      "args": [
+        "x64"
+      ],
       "options": {
         "cwd": "${workspaceFolder}"
       },
       "group": "build",
-      "problemMatcher": ["$gcc"]
-    },
-    {
-      "label": "build w64devkit (Debug x86)",
-      "type": "shell",
-      "command": ".\\build-w64devkit.cmd",
-      "args": ["x86", "Debug"],
-      "options": {
-        "cwd": "${workspaceFolder}"
-      },
-      "group": "build",
-      "problemMatcher": ["$gcc"]
+      "problemMatcher": [
+        "$gcc"
+      ]
     },
     {
       "label": "build w64devkit (Release x86)",
       "type": "shell",
       "command": ".\\build-w64devkit.cmd",
-      "args": ["x86", "Release"],
+      "args": [
+        "x86"
+      ],
       "options": {
         "cwd": "${workspaceFolder}"
       },
       "group": "build",
-      "problemMatcher": ["$gcc"]
+      "problemMatcher": [
+        "$gcc"
+      ]
     }
   ]
 }

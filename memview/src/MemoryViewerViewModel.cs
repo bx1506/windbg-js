@@ -661,12 +661,25 @@ namespace WinDbgMemViewer
             }
         }
 
-        /// <summary>Собирает данные для всплывающей подсказки по значению (адресу).</summary>
+        /// <summary>
+        /// Собирает данные для всплывающей подсказки по значению (адресу).
+        /// Возвращает null, если память по адресу не читается.
+        /// </summary>
         public async Task<string> BuildHoverInfoAsync(ulong address)
         {
+            MemoryReadResult probe = await TryReadAsync(address, 1);
+            if (probe == null || probe.Valid == null || probe.Valid.Length == 0 || !probe.Valid[0])
+                return null;
+
             string symbol = await ResolveHoverSymbolAsync(address);
             string unicode = await ReadStringAsync(address, true);
             string ansi = await ReadStringAsync(address, false);
+            string uintText = string.Empty;
+            MemoryReadResult uintResult = await TryReadAsync(address, 4);
+            ulong uintValue;
+            if (uintResult != null && TryGetValue(uintResult, 0, 4, out uintValue))
+                uintText = ((uint)uintValue).ToString(CultureInfo.InvariantCulture);
+
             var disasmLines = new List<string>();
             try
             {
@@ -687,14 +700,15 @@ namespace WinDbgMemViewer
             catch
             {
             }
-            if (disasmLines.Count == 0)
-                disasmLines.Add("??");
 
+            string widthFormat = m_isX64 ? "x16" : "x8";
             var sb = new StringBuilder();
-            sb.Append("symbol: ").Append(symbol ?? "??");
-            sb.Append("\nunicode: ").Append(unicode ?? "??");
-            sb.Append("\nansi: ").Append(ansi ?? "??");
-            sb.Append("\ndisasm:");
+            sb.Append("address: 0x").Append(address.ToString(widthFormat, CultureInfo.InvariantCulture));
+            sb.Append("\n symbol: ").Append(symbol ?? string.Empty);
+            sb.Append("\nunicode: ").Append(unicode ?? string.Empty);
+            sb.Append("\n   ansi: ").Append(ansi ?? string.Empty);
+            sb.Append("\n   uint: ").Append(uintText);
+            sb.Append("\n disasm:");
             foreach (string line in disasmLines)
                 sb.Append("\n").Append(line);
             return sb.ToString();
@@ -717,7 +731,7 @@ namespace WinDbgMemViewer
             catch
             {
             }
-            return "??";
+            return null;
         }
 
         /// <summary>Резолвит символы для значений последней колонки через .printf "%y".</summary>

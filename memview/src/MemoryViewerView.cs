@@ -834,6 +834,12 @@ namespace WinDbgMemViewer
             }
             if (generation != m_hoverGeneration)
                 return;
+            if (string.IsNullOrEmpty(info))
+            {
+                m_valuePopup.IsOpen = false;
+                m_hoverTextBlock.Text = string.Empty;
+                return;
+            }
             m_hoverTextBlock.Text = info;
             m_hoverTextBlock.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             PositionHoverTooltip(m_lastHoverPoint);

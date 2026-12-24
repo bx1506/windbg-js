@@ -533,10 +533,16 @@ base end size kind type state protect detail readable
 ## Структура репозитория
 
 ```
+dumpinfo/       — WinDbg/cdb extension dumpinfo.dll, документация — dumpinfo/README.md
+memview/        — UI-расширение WinDbgX «Memory Viewer», документация — memview/README.md
 js/walk.js      — контейнеры MSVC и перечисление хипов
 js/AGENTS.md    — детали API, устройство команд, известные грабли
 test/           — C++-проект, генерирующий тестовые дампы
 ```
+
+Проекты собираются в `.tmp/<проект>/` (игнорируется git), готовые
+Release-бинари копируются в `bin/` внутри проекта: `dumpinfo/bin/<arch>/`,
+`memview/bin/`, `test/bin/<arch>/`.
 
 `test/` собирается MSVC или w64devkit (x86 и x64), создаёт список, дерево и
 набор куч разного вида, а затем пишет полный дамп памяти процесса.

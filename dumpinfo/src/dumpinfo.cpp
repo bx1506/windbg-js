@@ -1,6 +1,6 @@
 // dumpinfo.dll - WinDbg/cdb extension: dump metadata, memory map, modules,
 // threads, PEB and optional minidump streams without ntdll/PDB symbols.
-// Protocol and record layout: docs/dumpinfo.md.
+// Protocol and record layout: dumpinfo/doc/dumpinfo.md.
 //
 // Build: see build.cmd (Release /MT, x86/x64/arm64).
 

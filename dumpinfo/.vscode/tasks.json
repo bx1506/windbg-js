@@ -12,25 +12,13 @@
         "/m",
         "/v:minimal"
       ],
+      "problemMatcher": [
+        "$msCompile"
+      ],
       "group": {
         "kind": "build",
         "isDefault": true
-      },
-      "problemMatcher": ["$msCompile"]
-    },
-    {
-      "label": "build (Debug x64)",
-      "type": "shell",
-      "command": "C:\\programs\\buildTools\\MSBuild\\Current\\Bin\\MSBuild.exe",
-      "args": [
-        "${workspaceFolder}\\dumpinfo.vcxproj",
-        "/p:Configuration=Debug",
-        "/p:Platform=x64",
-        "/m",
-        "/v:minimal"
-      ],
-      "group": "build",
-      "problemMatcher": ["$msCompile"]
+      }
     },
     {
       "label": "build (Release x86)",
@@ -43,22 +31,10 @@
         "/m",
         "/v:minimal"
       ],
-      "group": "build",
-      "problemMatcher": ["$msCompile"]
-    },
-    {
-      "label": "build (Debug x86)",
-      "type": "shell",
-      "command": "C:\\programs\\buildTools\\MSBuild\\Current\\Bin\\MSBuild.exe",
-      "args": [
-        "${workspaceFolder}\\dumpinfo.vcxproj",
-        "/p:Configuration=Debug",
-        "/p:Platform=Win32",
-        "/m",
-        "/v:minimal"
+      "problemMatcher": [
+        "$msCompile"
       ],
-      "group": "build",
-      "problemMatcher": ["$msCompile"]
+      "group": "build"
     },
     {
       "label": "build (Release ARM64)",
@@ -71,22 +47,10 @@
         "/m",
         "/v:minimal"
       ],
-      "group": "build",
-      "problemMatcher": ["$msCompile"]
-    },
-    {
-      "label": "build (Debug ARM64)",
-      "type": "shell",
-      "command": "C:\\programs\\buildTools\\MSBuild\\Current\\Bin\\MSBuild.exe",
-      "args": [
-        "${workspaceFolder}\\dumpinfo.vcxproj",
-        "/p:Configuration=Debug",
-        "/p:Platform=ARM64",
-        "/m",
-        "/v:minimal"
+      "problemMatcher": [
+        "$msCompile"
       ],
-      "group": "build",
-      "problemMatcher": ["$msCompile"]
+      "group": "build"
     },
     {
       "label": "rebuild (Release x64)",
@@ -100,21 +64,9 @@
         "/m",
         "/v:minimal"
       ],
-      "problemMatcher": ["$msCompile"]
-    },
-    {
-      "label": "rebuild (Debug x64)",
-      "type": "shell",
-      "command": "C:\\programs\\buildTools\\MSBuild\\Current\\Bin\\MSBuild.exe",
-      "args": [
-        "${workspaceFolder}\\dumpinfo.vcxproj",
-        "/t:Rebuild",
-        "/p:Configuration=Debug",
-        "/p:Platform=x64",
-        "/m",
-        "/v:minimal"
-      ],
-      "problemMatcher": ["$msCompile"]
+      "problemMatcher": [
+        "$msCompile"
+      ]
     },
     {
       "label": "rebuild (Release x86)",
@@ -128,21 +80,9 @@
         "/m",
         "/v:minimal"
       ],
-      "problemMatcher": ["$msCompile"]
-    },
-    {
-      "label": "rebuild (Debug x86)",
-      "type": "shell",
-      "command": "C:\\programs\\buildTools\\MSBuild\\Current\\Bin\\MSBuild.exe",
-      "args": [
-        "${workspaceFolder}\\dumpinfo.vcxproj",
-        "/t:Rebuild",
-        "/p:Configuration=Debug",
-        "/p:Platform=Win32",
-        "/m",
-        "/v:minimal"
-      ],
-      "problemMatcher": ["$msCompile"]
+      "problemMatcher": [
+        "$msCompile"
+      ]
     },
     {
       "label": "rebuild (Release ARM64)",
@@ -156,21 +96,9 @@
         "/m",
         "/v:minimal"
       ],
-      "problemMatcher": ["$msCompile"]
-    },
-    {
-      "label": "rebuild (Debug ARM64)",
-      "type": "shell",
-      "command": "C:\\programs\\buildTools\\MSBuild\\Current\\Bin\\MSBuild.exe",
-      "args": [
-        "${workspaceFolder}\\dumpinfo.vcxproj",
-        "/t:Rebuild",
-        "/p:Configuration=Debug",
-        "/p:Platform=ARM64",
-        "/m",
-        "/v:minimal"
-      ],
-      "problemMatcher": ["$msCompile"]
+      "problemMatcher": [
+        "$msCompile"
+      ]
     },
     {
       "label": "clean (Release x64)",
@@ -183,7 +111,9 @@
         "/p:Platform=x64",
         "/v:minimal"
       ],
-      "problemMatcher": ["$msCompile"]
+      "problemMatcher": [
+        "$msCompile"
+      ]
     },
     {
       "label": "clean (Release x86)",
@@ -196,7 +126,9 @@
         "/p:Platform=Win32",
         "/v:minimal"
       ],
-      "problemMatcher": ["$msCompile"]
+      "problemMatcher": [
+        "$msCompile"
+      ]
     },
     {
       "label": "clean (Release ARM64)",
@@ -209,46 +141,9 @@
         "/p:Platform=ARM64",
         "/v:minimal"
       ],
-      "problemMatcher": ["$msCompile"]
-    },
-    {
-      "label": "clean (Debug x64)",
-      "type": "shell",
-      "command": "C:\\programs\\buildTools\\MSBuild\\Current\\Bin\\MSBuild.exe",
-      "args": [
-        "${workspaceFolder}\\dumpinfo.vcxproj",
-        "/t:Clean",
-        "/p:Configuration=Debug",
-        "/p:Platform=x64",
-        "/v:minimal"
-      ],
-      "problemMatcher": ["$msCompile"]
-    },
-    {
-      "label": "clean (Debug x86)",
-      "type": "shell",
-      "command": "C:\\programs\\buildTools\\MSBuild\\Current\\Bin\\MSBuild.exe",
-      "args": [
-        "${workspaceFolder}\\dumpinfo.vcxproj",
-        "/t:Clean",
-        "/p:Configuration=Debug",
-        "/p:Platform=Win32",
-        "/v:minimal"
-      ],
-      "problemMatcher": ["$msCompile"]
-    },
-    {
-      "label": "clean (Debug ARM64)",
-      "type": "shell",
-      "command": "C:\\programs\\buildTools\\MSBuild\\Current\\Bin\\MSBuild.exe",
-      "args": [
-        "${workspaceFolder}\\dumpinfo.vcxproj",
-        "/t:Clean",
-        "/p:Configuration=Debug",
-        "/p:Platform=ARM64",
-        "/v:minimal"
-      ],
-      "problemMatcher": ["$msCompile"]
+      "problemMatcher": [
+        "$msCompile"
+      ]
     }
   ]
 }
