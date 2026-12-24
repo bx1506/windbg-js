@@ -661,6 +661,65 @@ namespace WinDbgMemViewer
             }
         }
 
+        /// <summary>Собирает данные для всплывающей подсказки по значению (адресу).</summary>
+        public async Task<string> BuildHoverInfoAsync(ulong address)
+        {
+            string symbol = await ResolveHoverSymbolAsync(address);
+            string unicode = await ReadStringAsync(address, true);
+            string ansi = await ReadStringAsync(address, false);
+            var disasmLines = new List<string>();
+            try
+            {
+                IEnumerable<DisassemblyLine> lines = await m_targetQuery.GetDisassemblyAsync(address, 0, 7);
+                if (lines != null)
+                {
+                    foreach (DisassemblyLine line in lines)
+                    {
+                        string text = (line.Text ?? string.Empty).Replace("\r", string.Empty).Trim();
+                        if (text.Length == 0)
+                            continue;
+                        disasmLines.Add(text);
+                        if (disasmLines.Count >= 8)
+                            break;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            if (disasmLines.Count == 0)
+                disasmLines.Add("??");
+
+            var sb = new StringBuilder();
+            sb.Append("symbol: ").Append(symbol ?? "??");
+            sb.Append("\nunicode: ").Append(unicode ?? "??");
+            sb.Append("\nansi: ").Append(ansi ?? "??");
+            sb.Append("\ndisasm:");
+            foreach (string line in disasmLines)
+                sb.Append("\n").Append(line);
+            return sb.ToString();
+        }
+
+        private async Task<string> ResolveHoverSymbolAsync(ulong address)
+        {
+            try
+            {
+                string command = string.Format(CultureInfo.InvariantCulture,
+                    ".printf \"@<<<0:%y>>>\", 0x{0:x}", address);
+                string text = await m_console.ExecuteCommandAndCaptureOutputAsync(command);
+                var unique = new List<ulong> { address };
+                var resolved = new Dictionary<ulong, string>();
+                ParsePrintfSymbols(text, unique, 0, 1, resolved);
+                string symbol;
+                if (resolved.TryGetValue(address, out symbol) && !string.IsNullOrEmpty(symbol))
+                    return symbol;
+            }
+            catch
+            {
+            }
+            return "??";
+        }
+
         /// <summary>Резолвит символы для значений последней колонки через .printf "%y".</summary>
         private async Task<string[]> ResolveSymbolsAsync(ulong[][] values, bool[][] valid, int depth, int generation)
         {

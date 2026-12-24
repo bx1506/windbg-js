@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Data;
 using System.Windows.Documents;
 using System.Windows.Input;
@@ -26,6 +27,12 @@ namespace WinDbgMemViewer
         private readonly ListBox m_rowsList;
         private readonly Canvas m_editOverlay;
         private TextBox m_rowEditor;
+        private readonly Popup m_valuePopup;
+        private readonly TextBlock m_hoverTextBlock;
+        private double m_charWidth;
+        private ulong? m_lastHoverValue;
+        private Point m_lastHoverPoint;
+        private int m_hoverGeneration;
         private ScrollViewer m_listScrollViewer;
         private double m_rowHeight = 18.0;
         private bool m_initializedControls;
@@ -150,6 +157,31 @@ namespace WinDbgMemViewer
             Grid.SetRow(statusText, 2);
             m_root.Children.Add(statusText);
 
+            m_hoverTextBlock = new TextBlock
+            {
+                FontFamily = m_rowsList.FontFamily,
+                FontSize = m_rowsList.FontSize,
+                TextWrapping = TextWrapping.NoWrap
+            };
+            AutomationProperties.SetAutomationId(m_hoverTextBlock, "MemViewer.HoverToolTipText");
+            m_hoverTextBlock.Foreground = SystemColors.InfoTextBrush;
+            var tipBorder = new Border
+            {
+                Background = SystemColors.InfoBrush,
+                BorderBrush = SystemColors.InfoTextBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(6, 4, 6, 4),
+                Child = m_hoverTextBlock
+            };
+            m_valuePopup = new Popup
+            {
+                Placement = PlacementMode.Absolute,
+                StaysOpen = true,
+                AllowsTransparency = true,
+                IsHitTestVisible = false,
+                Child = tipBorder
+            };
+
             Content = m_root;
 
             ApplyThemeFonts();
@@ -161,6 +193,8 @@ namespace WinDbgMemViewer
             m_rowsList.PreviewKeyDown += OnRowsPreviewKeyDown;
             m_rowsList.PreviewMouseWheel += OnRowsPreviewMouseWheel;
             m_rowsList.MouseDoubleClick += OnRowsMouseDoubleClick;
+            m_rowsList.MouseMove += OnRowsMouseMove;
+            m_rowsList.MouseLeave += OnRowsMouseLeave;
             m_rowsList.SelectionChanged += OnRowsSelectionChanged;
             m_rowsList.PreviewMouseRightButtonDown += OnRowsPreviewMouseRightButtonDown;
             m_rowsList.MouseRightButtonUp += OnRowsMouseRightButtonUp;
@@ -279,6 +313,12 @@ namespace WinDbgMemViewer
 
             m_rowsList.FontFamily = consoleFamily;
             m_rowsList.FontSize = effectiveConsoleSize;
+            m_charWidth = MeasureCharWidth(16);
+            if (m_hoverTextBlock != null)
+            {
+                m_hoverTextBlock.FontFamily = consoleFamily;
+                m_hoverTextBlock.FontSize = effectiveConsoleSize;
+            }
 
             double newRowHeight = CalculateRowHeight(consoleFamily, effectiveConsoleSize);
             if (m_rowsList.ItemContainerStyle == null || Math.Abs(newRowHeight - m_rowHeight) > 0.01)
@@ -398,6 +438,7 @@ namespace WinDbgMemViewer
                     if (rows != m_lastRowCount)
                     {
                         m_lastRowCount = rows;
+                        CloseHoverTooltip();
                         HideRowEditor();
                         await m_viewModel.SetRowCountAsync(rows);
                     }
@@ -489,6 +530,7 @@ namespace WinDbgMemViewer
                 return;
             try
             {
+                CloseHoverTooltip();
                 HideRowEditor();
                 bool isX64 = m_x64Box.IsChecked == true;
                 bool changed = m_viewModel.IsX64 != isX64;
@@ -509,6 +551,7 @@ namespace WinDbgMemViewer
                 return;
             try
             {
+                CloseHoverTooltip();
                 HideRowEditor();
                 MemoryOutputMode mode = IndexToMode(m_modeCombo.SelectedIndex);
                 if (m_viewModel.Mode != mode)
@@ -593,6 +636,7 @@ namespace WinDbgMemViewer
         {
             try
             {
+                CloseHoverTooltip();
                 bool ctrl = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
                 if (ctrl && (e.Key == Key.Up || e.Key == Key.Down))
                 {
@@ -654,6 +698,7 @@ namespace WinDbgMemViewer
             e.Handled = true;
             try
             {
+                CloseHoverTooltip();
                 HideRowEditor();
                 int notches = Math.Max(1, Math.Abs(e.Delta) / 120);
                 int linesPerNotch = SystemParameters.WheelScrollLines;
@@ -692,6 +737,7 @@ namespace WinDbgMemViewer
                 int index = m_rowsList.ItemContainerGenerator.IndexFromContainer(item);
                 if (index < 0)
                     return;
+                CloseHoverTooltip();
                 m_rowsList.SelectedIndex = index;
                 m_viewModel.SelectedRowIndex = index;
                 ShowRowEditor(item, index);
@@ -701,6 +747,142 @@ namespace WinDbgMemViewer
             {
                 m_viewModel.ReportError(ex);
             }
+        }
+
+        private string GetHoverCell(ListBoxItem item, MouseEventArgs e)
+        {
+            int width = m_viewModel.IsX64 ? 16 : 8;
+            int columns = m_viewModel.DerefDepth + 2;
+            int totalChars = columns * (width + 1) - 1;
+            TextBlock textBlock = FindVisualChild<TextBlock>(item);
+            Point point = textBlock != null ? e.GetPosition(textBlock) : e.GetPosition(item);
+            double charWidth = m_charWidth > 0 ? m_charWidth : MeasureCharWidth(width);
+            if (charWidth <= 0 || point.X < 0)
+                return null;
+            int charIndex = (int)Math.Floor(point.X / charWidth);
+            if (charIndex < 0 || charIndex >= totalChars)
+                return null;
+            int posInColumn = charIndex % (width + 1);
+            if (posInColumn >= width)
+                return null;
+            int column = charIndex / (width + 1);
+            int index = m_rowsList.ItemContainerGenerator.IndexFromContainer(item);
+            if (index < 0 || index >= m_rowsList.Items.Count)
+                return null;
+            string row = m_rowsList.Items[index] as string;
+            if (string.IsNullOrEmpty(row))
+                return null;
+            int start = column * (width + 1);
+            if (start + width > row.Length)
+                return null;
+            return row.Substring(start, width);
+        }
+
+        // Наведение на значение в любой колонке: формируем подсказку с символом,
+        // строками Unicode/ANSI и дизассемблированием по этому адресу.
+        private void OnRowsMouseMove(object sender, MouseEventArgs e)
+        {
+            try
+            {
+                m_lastHoverPoint = e.GetPosition(m_rowsList);
+                ListBoxItem item = FindListBoxItem(e.OriginalSource);
+                if (item == null)
+                {
+                    CloseHoverTooltip();
+                    return;
+                }
+                string cell = GetHoverCell(item, e);
+                ulong value;
+                if (string.IsNullOrEmpty(cell) || cell.IndexOf('?') >= 0 ||
+                    !ulong.TryParse(cell, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out value))
+                {
+                    CloseHoverTooltip();
+                    return;
+                }
+                if (m_lastHoverValue.HasValue && m_lastHoverValue.Value == value)
+                {
+                    if (m_valuePopup.IsOpen)
+                        PositionHoverTooltip(m_lastHoverPoint);
+                    return;
+                }
+                m_lastHoverValue = value;
+                int generation = ++m_hoverGeneration;
+                var unused = UpdateHoverTooltipAsync(value, generation);
+            }
+            catch (Exception ex)
+            {
+                m_viewModel.ReportError(ex);
+            }
+        }
+
+        private void OnRowsMouseLeave(object sender, MouseEventArgs e)
+        {
+            CloseHoverTooltip();
+        }
+
+        private async Task UpdateHoverTooltipAsync(ulong value, int generation)
+        {
+            string info;
+            try
+            {
+                info = await m_viewModel.BuildHoverInfoAsync(value);
+            }
+            catch (Exception ex)
+            {
+                m_viewModel.ReportError(ex);
+                return;
+            }
+            if (generation != m_hoverGeneration)
+                return;
+            m_hoverTextBlock.Text = info;
+            m_hoverTextBlock.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            PositionHoverTooltip(m_lastHoverPoint);
+            if (!m_valuePopup.IsOpen)
+                m_valuePopup.IsOpen = true;
+            _ = Dispatcher.BeginInvoke(new Action(delegate
+            {
+                if (m_valuePopup.IsOpen)
+                    PositionHoverTooltip(m_lastHoverPoint);
+            }), DispatcherPriority.Loaded);
+        }
+
+        // Размещает подсказку рядом с курсором, не давая ей уйти за пределы списка.
+        private void PositionHoverTooltip(Point hoverPoint)
+        {
+            double width = m_hoverTextBlock.DesiredSize.Width;
+            if (width <= 0)
+                width = m_hoverTextBlock.ActualWidth;
+            double height = m_hoverTextBlock.DesiredSize.Height;
+            if (height <= 0)
+                height = m_hoverTextBlock.ActualHeight;
+            double tipWidth = width + 24;
+            double tipHeight = height + 18;
+            Point screenPoint = m_rowsList.PointToScreen(hoverPoint);
+            PresentationSource source = PresentationSource.FromVisual(m_rowsList);
+            if (source != null && source.CompositionTarget != null)
+                screenPoint = source.CompositionTarget.TransformFromDevice.Transform(screenPoint);
+            double x = screenPoint.X + 14;
+            double y = screenPoint.Y + 18;
+            double virtualLeft = SystemParameters.VirtualScreenLeft;
+            double virtualTop = SystemParameters.VirtualScreenTop;
+            double virtualRight = virtualLeft + SystemParameters.VirtualScreenWidth;
+            double virtualBottom = virtualTop + SystemParameters.VirtualScreenHeight;
+            if (x + tipWidth > virtualRight)
+                x = screenPoint.X - tipWidth - 10;
+            if (y + tipHeight > virtualBottom)
+                y = screenPoint.Y - tipHeight - 10;
+            if (x < virtualLeft) x = virtualLeft;
+            if (y < virtualTop) y = virtualTop;
+            m_valuePopup.HorizontalOffset = x;
+            m_valuePopup.VerticalOffset = y;
+        }
+
+        private void CloseHoverTooltip()
+        {
+            m_hoverGeneration++;
+            m_lastHoverValue = null;
+            if (m_valuePopup != null)
+                m_valuePopup.IsOpen = false;
         }
 
         private void ShowRowEditor(ListBoxItem item, int index)
@@ -802,6 +984,7 @@ namespace WinDbgMemViewer
             int index = m_rowsList.ItemContainerGenerator.IndexFromContainer(item);
             if (index >= 0)
             {
+                CloseHoverTooltip();
                 m_rowsList.SelectedIndex = index;
                 m_viewModel.SelectedRowIndex = index;
                 m_rowsList.Focus();
@@ -841,7 +1024,7 @@ namespace WinDbgMemViewer
             int maxColumn = m_viewModel.DerefDepth + 1;
             TextBlock textBlock = FindVisualChild<TextBlock>(item);
             Point point = textBlock != null ? e.GetPosition(textBlock) : e.GetPosition(item);
-            double charWidth = MeasureCharWidth(width);
+            double charWidth = m_charWidth > 0 ? m_charWidth : MeasureCharWidth(width);
             int charIndex = charWidth > 0 ? (int)Math.Floor(point.X / charWidth) : 0;
             if (charIndex < 0)
                 charIndex = 0;
