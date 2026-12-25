@@ -34,8 +34,7 @@ namespace WinDbgMemViewer
         Qwords = 6
     }
 
-    [Export]
-    public sealed class MemoryViewerViewModel : INotifyPropertyChanged
+    public sealed class MemoryViewerViewModel : INotifyPropertyChanged, IDisposable
     {
         /// <summary>Максимальное количество отображаемых строк.</summary>
         public const int MaxRowCount = 256;
@@ -61,9 +60,6 @@ namespace WinDbgMemViewer
 
         [Import]
         private IDbgEventBus m_eventBus;
-
-        [Import]
-        private IDbgToolWindowManager m_toolWindowManager;
 
         [Import]
         private IDbgReporter m_reporter;
@@ -209,15 +205,13 @@ namespace WinDbgMemViewer
             try { m_reporter.Error(false, ex, "Memory Viewer extension"); } catch { }
         }
 
-        public void ShowWindow()
+        public void Dispose()
         {
-            m_toolWindowManager.ActivateToolWindow("MemoryViewerToolWindow");
-        }
-
-        [ClientCommand(Name = ".memview", Description = "Opens the Memory Viewer tab.")]
-        public void ShowMemoryViewer()
-        {
-            ShowWindow();
+            if (m_eventSubscribed)
+            {
+                try { m_eventBus.Unsubscribe<TargetStatePropertyChangedEventArgs>(OnTargetStatePropertyChanged); } catch { }
+                m_eventSubscribed = false;
+            }
         }
 
         /// <summary>

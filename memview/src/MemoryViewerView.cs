@@ -11,15 +11,18 @@ using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
+using DbgX.Interfaces;
 using DbgX.Interfaces.Services;
 using DbgX.Interfaces.UI;
 
 namespace WinDbgMemViewer
 {
-    public sealed class MemoryViewerView : ToolWindowView
+    public sealed class MemoryViewerView : ToolWindowView, IDbgNotifyTabClosed
     {
         private readonly MemoryViewerViewModel m_viewModel;
         private readonly IDbgThemeService m_themeService;
+        private readonly Action m_onClosed;
+        private bool m_tabClosed;
         private readonly Grid m_root;
         private readonly TextBox m_addressBox;
         private readonly CheckBox m_x64Box;
@@ -45,13 +48,14 @@ namespace WinDbgMemViewer
         private bool m_rowCountRefreshPending;
         private int m_lastRowCount;
 
-        public MemoryViewerView(MemoryViewerViewModel viewModel, IDbgThemeService themeService)
+        public MemoryViewerView(MemoryViewerViewModel viewModel, IDbgThemeService themeService, Action onClosed)
         {
             m_viewModel = viewModel;
             m_themeService = themeService;
+            m_onClosed = onClosed;
             DataContext = viewModel;
 
-            ToolWindowView.SetTabTitle(this, new ToolWindowTitle("Memory Viewer"));
+            ToolWindowView.SetTabTitle(this, new ToolWindowTitle("MemView"));
             ToolWindowView.SetIsWindowPersisted(this, true);
             ToolWindowView.SetIsDocument(this, true);
 
@@ -621,6 +625,23 @@ namespace WinDbgMemViewer
                 InputManager.Current.PreProcessInput -= OnPreProcessInput;
                 m_inputHooked = false;
             }
+        }
+
+        public bool OnTabClosed()
+        {
+            if (m_tabClosed)
+                return true;
+            m_tabClosed = true;
+            try { CloseHoverTooltip(); } catch { }
+            OnUnloaded(this, null);
+            INotifyPropertyChanged themeNotify = m_themeService as INotifyPropertyChanged;
+            if (themeNotify != null)
+                themeNotify.PropertyChanged -= OnThemePropertyChanged;
+            m_viewModel.PropertyChanged -= OnViewModelPropertyChanged;
+            m_viewModel.Dispose();
+            if (m_onClosed != null)
+                m_onClosed();
+            return true;
         }
 
         // WinDbg глобально перехватывает Ctrl+Up/Down (переход по кадрам стека) на уровне окна
