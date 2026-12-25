@@ -166,11 +166,12 @@ test/
 Сборка из терминала:
 
 ```powershell
-& "C:\Program Files (x86)\Microsoft Visual Studio\2019\Community\MSBuild\Current\Bin\MSBuild.exe" `
-  .\test.vcxproj /p:Configuration=Release /p:Platform=x64 /m
+msbuild .\test.vcxproj /p:Configuration=Release /p:Platform=x64 /m
 ```
 
 Для x86 замените `Platform=x64` на `Platform=Win32`.
+
+`msbuild` должен быть доступен в `PATH` (например, из Developer Command Prompt).
 
 Результат MSVC-сборки — `.tmp\test\x64\test.exe` (или `.tmp\test\x86\test.exe`)
 и копия `bin\x64\test.exe` (или `bin\x86\test.exe`).
@@ -179,8 +180,7 @@ test/
 `LNK1201`. В этом случае собирайте в отдельный каталог:
 
 ```powershell
-& "C:\Program Files (x86)\Microsoft Visual Studio\2019\Community\MSBuild\Current\Bin\MSBuild.exe" `
-  .\test.vcxproj /p:Configuration=Release /p:Platform=x64 `
+msbuild .\test.vcxproj /p:Configuration=Release /p:Platform=x64 `
   /p:OutDir=.\build_sig\x64\ /p:IntDir=.\build_sig\obj\x64\ /m
 ```
 

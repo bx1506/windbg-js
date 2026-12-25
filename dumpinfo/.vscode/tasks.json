@@ -4,7 +4,7 @@
     {
       "label": "build (Release x64)",
       "type": "shell",
-      "command": "C:\\programs\\buildTools\\MSBuild\\Current\\Bin\\MSBuild.exe",
+      "command": "msbuild",
       "args": [
         "${workspaceFolder}\\dumpinfo.vcxproj",
         "/p:Configuration=Release",
@@ -23,7 +23,7 @@
     {
       "label": "build (Release x86)",
       "type": "shell",
-      "command": "C:\\programs\\buildTools\\MSBuild\\Current\\Bin\\MSBuild.exe",
+      "command": "msbuild",
       "args": [
         "${workspaceFolder}\\dumpinfo.vcxproj",
         "/p:Configuration=Release",
@@ -39,7 +39,7 @@
     {
       "label": "build (Release ARM64)",
       "type": "shell",
-      "command": "C:\\programs\\buildTools\\MSBuild\\Current\\Bin\\MSBuild.exe",
+      "command": "msbuild",
       "args": [
         "${workspaceFolder}\\dumpinfo.vcxproj",
         "/p:Configuration=Release",
@@ -55,7 +55,7 @@
     {
       "label": "rebuild (Release x64)",
       "type": "shell",
-      "command": "C:\\programs\\buildTools\\MSBuild\\Current\\Bin\\MSBuild.exe",
+      "command": "msbuild",
       "args": [
         "${workspaceFolder}\\dumpinfo.vcxproj",
         "/t:Rebuild",
@@ -71,7 +71,7 @@
     {
       "label": "rebuild (Release x86)",
       "type": "shell",
-      "command": "C:\\programs\\buildTools\\MSBuild\\Current\\Bin\\MSBuild.exe",
+      "command": "msbuild",
       "args": [
         "${workspaceFolder}\\dumpinfo.vcxproj",
         "/t:Rebuild",
@@ -87,7 +87,7 @@
     {
       "label": "rebuild (Release ARM64)",
       "type": "shell",
-      "command": "C:\\programs\\buildTools\\MSBuild\\Current\\Bin\\MSBuild.exe",
+      "command": "msbuild",
       "args": [
         "${workspaceFolder}\\dumpinfo.vcxproj",
         "/t:Rebuild",
@@ -103,7 +103,7 @@
     {
       "label": "clean (Release x64)",
       "type": "shell",
-      "command": "C:\\programs\\buildTools\\MSBuild\\Current\\Bin\\MSBuild.exe",
+      "command": "msbuild",
       "args": [
         "${workspaceFolder}\\dumpinfo.vcxproj",
         "/t:Clean",
@@ -118,7 +118,7 @@
     {
       "label": "clean (Release x86)",
       "type": "shell",
-      "command": "C:\\programs\\buildTools\\MSBuild\\Current\\Bin\\MSBuild.exe",
+      "command": "msbuild",
       "args": [
         "${workspaceFolder}\\dumpinfo.vcxproj",
         "/t:Clean",
@@ -133,7 +133,7 @@
     {
       "label": "clean (Release ARM64)",
       "type": "shell",
-      "command": "C:\\programs\\buildTools\\MSBuild\\Current\\Bin\\MSBuild.exe",
+      "command": "msbuild",
       "args": [
         "${workspaceFolder}\\dumpinfo.vcxproj",
         "/t:Clean",

@@ -1,6 +1,6 @@
 ﻿# Сборка WinDbgMemViewer.dll — UI-расширения WinDbgX «Memory Viewer».
-# Используется компилятор Roslyn из установленного .NET SDK; ссылки берутся из
-# сборок .NET 10 установленного пакета WinDbg, чтобы версии совпадали во время работы.
+# Используется компилятор Roslyn из установленного .NET SDK (dotnet берётся из PATH);
+# ссылки берутся из сборок .NET 10 установленного пакета WinDbg, чтобы версии совпадали во время работы.
 $ErrorActionPreference = 'Stop'
 
 $pkg = Get-AppxPackage Microsoft.WinDbg | Sort-Object Version -Descending | Select-Object -First 1
@@ -11,10 +11,22 @@ $repo = Split-Path -Parent $root
 $outDir = Join-Path $repo '.tmp\memview'
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-$csc = Get-ChildItem 'C:\Program Files\dotnet\sdk' -Directory |
-    Sort-Object { [version]$_.Name } -Descending |
-    ForEach-Object { Join-Path $_.FullName 'Roslyn\bincore\csc.dll' } |
-    Where-Object { Test-Path $_ } | Select-Object -First 1
+# Ищем csc.dll в самом новом .NET SDK, путь к которому сообщает dotnet --list-sdks.
+$csc = $null
+$sdkCandidates = @()
+foreach ($line in (& dotnet --list-sdks 2>$null)) {
+    if ($line -match '^\s*(\d+(?:\.\d+)+)\S*\s+\[(.+)\]\s*$') {
+        $sdkCandidates += New-Object PSObject -Property @{
+            Version = [version]($Matches[1])
+            Name = $Matches[1]
+            Root = $Matches[2]
+        }
+    }
+}
+foreach ($sdk in ($sdkCandidates | Sort-Object Version -Descending)) {
+    $candidate = Join-Path (Join-Path $sdk.Root $sdk.Name) 'Roslyn\bincore\csc.dll'
+    if (Test-Path $candidate) { $csc = $candidate; break }
+}
 if (-not $csc) { throw 'csc.dll не найден (установите .NET SDK).' }
 
 $refNames = @(

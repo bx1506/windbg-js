@@ -46,7 +46,7 @@ dumpinfo\build.cmd arm64
 
 - `tasks.json` — сборка/пересборка/очистка через MSBuild для `x64`, `x86` (`Win32`) и
   `ARM64` в `Release`; задача по умолчанию — `build (Release x64)`
-  (`Ctrl+Shift+B`). Используется `C:\programs\buildTools\MSBuild\Current\Bin\MSBuild.exe`.
+  (`Ctrl+Shift+B`). Используется команда `msbuild` из `PATH`.
 - `c_cpp_properties.json` — IntelliSense для x64/x86/ARM64 (MSVC и Windows SDK 10.0.26100.0).
 - `extensions.json` — рекомендация `ms-vscode.cpptools`.
 

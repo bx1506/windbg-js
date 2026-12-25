@@ -4,7 +4,7 @@
     {
       "label": "build (Release x64)",
       "type": "shell",
-      "command": "C:\\Program Files (x86)\\Microsoft Visual Studio\\2019\\Community\\MSBuild\\Current\\Bin\\MSBuild.exe",
+      "command": "msbuild",
       "args": [
         "${workspaceFolder}\\test.vcxproj",
         "/p:Configuration=Release",
@@ -23,7 +23,7 @@
     {
       "label": "build (Release x86)",
       "type": "shell",
-      "command": "C:\\Program Files (x86)\\Microsoft Visual Studio\\2019\\Community\\MSBuild\\Current\\Bin\\MSBuild.exe",
+      "command": "msbuild",
       "args": [
         "${workspaceFolder}\\test.vcxproj",
         "/p:Configuration=Release",
@@ -39,7 +39,7 @@
     {
       "label": "rebuild (Release x64)",
       "type": "shell",
-      "command": "C:\\Program Files (x86)\\Microsoft Visual Studio\\2019\\Community\\MSBuild\\Current\\Bin\\MSBuild.exe",
+      "command": "msbuild",
       "args": [
         "${workspaceFolder}\\test.vcxproj",
         "/t:Rebuild",
@@ -55,7 +55,7 @@
     {
       "label": "rebuild (Release x86)",
       "type": "shell",
-      "command": "C:\\Program Files (x86)\\Microsoft Visual Studio\\2019\\Community\\MSBuild\\Current\\Bin\\MSBuild.exe",
+      "command": "msbuild",
       "args": [
         "${workspaceFolder}\\test.vcxproj",
         "/t:Rebuild",
@@ -71,7 +71,7 @@
     {
       "label": "clean (Release x64)",
       "type": "shell",
-      "command": "C:\\Program Files (x86)\\Microsoft Visual Studio\\2019\\Community\\MSBuild\\Current\\Bin\\MSBuild.exe",
+      "command": "msbuild",
       "args": [
         "${workspaceFolder}\\test.vcxproj",
         "/t:Clean",
@@ -86,7 +86,7 @@
     {
       "label": "clean (Release x86)",
       "type": "shell",
-      "command": "C:\\Program Files (x86)\\Microsoft Visual Studio\\2019\\Community\\MSBuild\\Current\\Bin\\MSBuild.exe",
+      "command": "msbuild",
       "args": [
         "${workspaceFolder}\\test.vcxproj",
         "/t:Clean",
