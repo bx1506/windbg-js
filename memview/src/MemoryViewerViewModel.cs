@@ -22,10 +22,16 @@ namespace WinDbgMemViewer
         None = 0,
         /// <summary>Символ для значения последней колонки.</summary>
         Symbols = 1,
-        /// <summary>ANSI-строка по адресу из значения последней колонки.</summary>
-        Ansi = 2,
         /// <summary>Unicode-строка (UTF-16LE) по адресу из значения последней колонки.</summary>
-        Unicode = 3
+        Unicode = 2,
+        /// <summary>8 dword (32 байта) в hex по адресу из значения последней колонки.</summary>
+        Dwords = 3,
+        /// <summary>24 байта в hex через пробел по адресу из значения последней колонки.</summary>
+        Bytes = 4,
+        /// <summary>ANSI-строка по адресу из значения последней колонки.</summary>
+        Ansi = 5,
+        /// <summary>4 qword (32 байта) в hex по адресу из значения последней колонки.</summary>
+        Qwords = 6
     }
 
     [Export]
@@ -410,10 +416,13 @@ namespace WinDbgMemViewer
             if (row >= m_lastPrimaryValid.Length || !m_lastPrimaryValid[row])
                 return;
 
-            ulong target = m_lastPrimaryValues[row];
+            ulong target = m_isX64 ? m_lastPrimaryValues[row] : (m_lastPrimaryValues[row] & 0xFFFFFFFFUL);
+            int size = m_isX64 ? 8 : 4;
+            ulong offset = (ulong)row * (ulong)size;
+            ulong newBase = target >= offset ? target - offset : 0;
             m_history.Push(new HistoryEntry(m_baseAddress, m_selectedRowIndex));
-            m_baseAddress = m_isX64 ? target : (target & 0xFFFFFFFFUL);
-            m_selectedRowIndex = 0;
+            m_baseAddress = m_isX64 ? newBase : (newBase & 0xFFFFFFFFUL);
+            m_selectedRowIndex = row;
             Raise("SelectedRowIndex");
             await RenderCurrentAsync(false);
         }
@@ -619,6 +628,12 @@ namespace WinDbgMemViewer
                     if (generation != m_renderGeneration)
                         return;
                 }
+                else if (m_mode == MemoryOutputMode.Dwords || m_mode == MemoryOutputMode.Qwords || m_mode == MemoryOutputMode.Bytes)
+                {
+                    suffixes = await ResolveDataAsync(values, valid, depth, m_mode, generation);
+                    if (generation != m_renderGeneration)
+                        return;
+                }
 
                 var lines = new List<string>(rows);
                 for (int i = 0; i < rows; i++)
@@ -633,7 +648,7 @@ namespace WinDbgMemViewer
                     }
                     if (suffixes != null && suffixes[i] != null)
                     {
-                        sb.Append(' ');
+                        sb.Append(" → ");
                         sb.Append(suffixes[i]);
                     }
                     lines.Add(sb.ToString());
@@ -663,22 +678,47 @@ namespace WinDbgMemViewer
 
         /// <summary>
         /// Собирает данные для всплывающей подсказки по значению (адресу).
-        /// Возвращает null, если память по адресу не читается.
+        /// Если память по адресу не читается, возвращает сообщение об этом.
         /// </summary>
         public async Task<string> BuildHoverInfoAsync(ulong address)
         {
             MemoryReadResult probe = await TryReadAsync(address, 1);
             if (probe == null || probe.Valid == null || probe.Valid.Length == 0 || !probe.Valid[0])
-                return null;
+                return "Memory at this address is not available for reading.";
 
             string symbol = await ResolveHoverSymbolAsync(address);
             string unicode = await ReadStringAsync(address, true);
             string ansi = await ReadStringAsync(address, false);
+
             string uintText = string.Empty;
             MemoryReadResult uintResult = await TryReadAsync(address, 4);
             ulong uintValue;
             if (uintResult != null && TryGetValue(uintResult, 0, 4, out uintValue))
                 uintText = ((uint)uintValue).ToString(CultureInfo.InvariantCulture);
+
+            string qwordsText = string.Empty;
+            string dwordsText = string.Empty;
+            MemoryReadResult wideResult = await TryReadAsync(address, 24);
+            if (wideResult != null)
+            {
+                var dwordParts = new List<string>(6);
+                for (int i = 0; i < 6; i++)
+                {
+                    ulong dwordValue;
+                    if (TryGetValue(wideResult, i * 4, 4, out dwordValue))
+                        dwordParts.Add(FormatHex(dwordValue, 8));
+                }
+                dwordsText = string.Join(" ", dwordParts);
+
+                var qwordParts = new List<string>(3);
+                for (int i = 0; i < 3; i++)
+                {
+                    ulong qwordValue;
+                    if (TryGetValue(wideResult, i * 8, 8, out qwordValue))
+                        qwordParts.Add(FormatHex(qwordValue, 16));
+                }
+                qwordsText = string.Join(" ", qwordParts);
+            }
 
             var disasmLines = new List<string>();
             try
@@ -701,13 +741,13 @@ namespace WinDbgMemViewer
             {
             }
 
-            string widthFormat = m_isX64 ? "x16" : "x8";
             var sb = new StringBuilder();
-            sb.Append("address: 0x").Append(address.ToString(widthFormat, CultureInfo.InvariantCulture));
-            sb.Append("\n symbol: ").Append(symbol ?? string.Empty);
-            sb.Append("\nunicode: ").Append(unicode ?? string.Empty);
+            sb.Append("   uint: ").Append(uintText);
+            sb.Append("\n dwords: ").Append(dwordsText);
+            sb.Append("\n qwords: ").Append(qwordsText);
+            sb.Append("\n\nunicode: ").Append(unicode ?? string.Empty);
             sb.Append("\n   ansi: ").Append(ansi ?? string.Empty);
-            sb.Append("\n   uint: ").Append(uintText);
+            sb.Append("\n\n symbol: ").Append(symbol ?? string.Empty);
             sb.Append("\n disasm:");
             foreach (string line in disasmLines)
                 sb.Append("\n").Append(line);
@@ -829,6 +869,70 @@ namespace WinDbgMemViewer
                     continue;
                 resolved[unique[start + index]] = symbol;
             }
+        }
+
+        /// <summary>Читает dwords/qwords/bytes по адресам из последней колонки.</summary>
+        private async Task<string[]> ResolveDataAsync(ulong[][] values, bool[][] valid, int depth, MemoryOutputMode mode, int generation)
+        {
+            int rows = values.GetLength(0);
+            var result = new string[rows];
+            var cache = new Dictionary<ulong, string>();
+            for (int i = 0; i < rows; i++)
+            {
+                if (!valid[i][depth])
+                    continue;
+                ulong address = values[i][depth];
+                string text;
+                if (!cache.TryGetValue(address, out text))
+                {
+                    text = await ReadDataAsync(address, mode);
+                    if (generation != m_renderGeneration)
+                        return null;
+                    cache[address] = text;
+                }
+                result[i] = text;
+            }
+            return result;
+        }
+
+        private async Task<string> ReadDataAsync(ulong address, MemoryOutputMode mode)
+        {
+            int count;
+            switch (mode)
+            {
+                case MemoryOutputMode.Dwords: count = 32; break;
+                case MemoryOutputMode.Qwords: count = 32; break;
+                case MemoryOutputMode.Bytes: count = 24; break;
+                default: return null;
+            }
+
+            MemoryReadResult result = await TryReadAsync(address, count);
+            if (result == null || result.Data == null || result.Valid == null)
+                return null;
+
+            var parts = new List<string>();
+            if (mode == MemoryOutputMode.Bytes)
+            {
+                int n = Math.Min(count, Math.Min(result.Data.Length, result.Valid.Length));
+                for (int i = 0; i < n; i++)
+                {
+                    if (!result.Valid[i])
+                        continue;
+                    parts.Add(result.Data[i].ToString("x2", CultureInfo.InvariantCulture));
+                }
+                return parts.Count == 0 ? null : string.Join(" ", parts);
+            }
+
+            int wordSize = mode == MemoryOutputMode.Dwords ? 4 : 8;
+            int wordFormatWidth = mode == MemoryOutputMode.Dwords ? 8 : 16;
+            int wordCount = count / wordSize;
+            for (int i = 0; i < wordCount; i++)
+            {
+                ulong value;
+                if (TryGetValue(result, i * wordSize, wordSize, out value))
+                    parts.Add(FormatHex(value, wordFormatWidth));
+            }
+            return parts.Count == 0 ? null : string.Join(" ", parts);
         }
 
         /// <summary>Читает ANSI/Unicode-строки по адресам из последней колонки.</summary>
@@ -986,6 +1090,9 @@ namespace WinDbgMemViewer
             switch (mode)
             {
                 case MemoryOutputMode.Symbols: return "Symbols";
+                case MemoryOutputMode.Dwords: return "Dwords";
+                case MemoryOutputMode.Qwords: return "Qwords";
+                case MemoryOutputMode.Bytes: return "Bytes";
                 case MemoryOutputMode.Ansi: return "ANSI";
                 case MemoryOutputMode.Unicode: return "Unicode";
                 default: return "no output";

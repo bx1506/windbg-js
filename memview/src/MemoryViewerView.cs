@@ -79,44 +79,60 @@ namespace WinDbgMemViewer
             AutomationProperties.SetName(m_x64Box, "x64");
             panel.Children.Add(m_x64Box);
 
+            // Лейбл и поле ввода адреса — одна группа, чтобы переносились вместе.
+            var addressGroup = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 12, 0)
+            };
             var addressLabel = new TextBlock
             {
                 Text = "address:",
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 4, 0)
             };
-            panel.Children.Add(addressLabel);
+            addressGroup.Children.Add(addressLabel);
 
             // Поле ввода адреса сделано компактным.
             m_addressBox = new TextBox
             {
                 Width = 150,
                 Text = viewModel.AddressExpression,
+                VerticalAlignment = VerticalAlignment.Center,
                 VerticalContentAlignment = VerticalAlignment.Center,
                 ToolTip = "WinDbg address expression (e.g. @$scopeip, @rsp, 0x12345678, module!symbol)"
             };
             AutomationProperties.SetAutomationId(m_addressBox, "MemViewer.AddressBox");
             AutomationProperties.SetName(m_addressBox, "address");
-            panel.Children.Add(m_addressBox);
+            addressGroup.Children.Add(m_addressBox);
+            panel.Children.Add(addressGroup);
 
+            // Лейбл и выпадающий список output — одна группа для совместного переноса.
+            var outputGroup = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center
+            };
             var modeLabel = new TextBlock
             {
                 Text = "output:",
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 4, 0)
             };
-            panel.Children.Add(modeLabel);
+            outputGroup.Children.Add(modeLabel);
 
             m_modeCombo = new ComboBox
             {
                 Width = 120,
                 VerticalAlignment = VerticalAlignment.Center,
-                Items = { string.Empty, "Symbols", "Unicode", "ANSI" },
+                Items = { string.Empty, "Symbols", "Unicode", "Dwords", "Bytes", "ANSI", "Qwords" },
                 SelectedIndex = ModeToIndex(viewModel.Mode)
             };
             AutomationProperties.SetAutomationId(m_modeCombo, "MemViewer.SymbolsCombo");
             AutomationProperties.SetName(m_modeCombo, "output mode");
-            panel.Children.Add(m_modeCombo);
+            outputGroup.Children.Add(m_modeCombo);
+            panel.Children.Add(outputGroup);
 
             Grid.SetRow(panel, 0);
             m_root.Children.Add(panel);
@@ -228,7 +244,10 @@ namespace WinDbgMemViewer
             {
                 case MemoryOutputMode.Symbols: return 1;
                 case MemoryOutputMode.Unicode: return 2;
-                case MemoryOutputMode.Ansi: return 3;
+                case MemoryOutputMode.Dwords: return 3;
+                case MemoryOutputMode.Bytes: return 4;
+                case MemoryOutputMode.Ansi: return 5;
+                case MemoryOutputMode.Qwords: return 6;
                 default: return 0;
             }
         }
@@ -239,7 +258,10 @@ namespace WinDbgMemViewer
             {
                 case 1: return MemoryOutputMode.Symbols;
                 case 2: return MemoryOutputMode.Unicode;
-                case 3: return MemoryOutputMode.Ansi;
+                case 3: return MemoryOutputMode.Dwords;
+                case 4: return MemoryOutputMode.Bytes;
+                case 5: return MemoryOutputMode.Ansi;
+                case 6: return MemoryOutputMode.Qwords;
                 default: return MemoryOutputMode.None;
             }
         }
@@ -568,7 +590,7 @@ namespace WinDbgMemViewer
 
         private async Task CycleOutputModeAsync(int direction)
         {
-            int count = 4;
+            int count = m_modeCombo.Items.Count;
             int current = ModeToIndex(m_viewModel.Mode);
             int next = (current + direction) % count;
             if (next < 0)

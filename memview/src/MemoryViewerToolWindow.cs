@@ -53,7 +53,10 @@ namespace WinDbgMemViewer
                     var button = new Fluent.Button
                     {
                         Header = "Memory Viewer",
-                        Size = Fluent.RibbonControlSize.Large
+                        Size = Fluent.RibbonControlSize.Large,
+                        // Используем штатную иконку памяти из ресурсов WinDbgX.
+                        Icon = "pack://application:,,,/DbgXUI;component/Resources/Ribbon/memory_16.png",
+                        LargeIcon = "pack://application:,,,/DbgXUI;component/Resources/Ribbon/memory_32.png"
                     };
                     button.Click += delegate
                     {
