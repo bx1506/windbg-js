@@ -150,7 +150,9 @@ namespace WinDbgMemViewer
             // Горизонтальный скролл появляется, когда строки шире окна;
             // CanContentScroll=false нужен, чтобы ListBox измерялся по ширине содержимого.
             ScrollViewer.SetVerticalScrollBarVisibility(m_rowsList, ScrollBarVisibility.Disabled);
-            ScrollViewer.SetHorizontalScrollBarVisibility(m_rowsList, ScrollBarVisibility.Auto);
+            // Полоса всегда зарезервирована, чтобы её появление/исчезновение не меняло
+            // ViewportHeight и число строк (иначе последняя широкая строка вызывает мерцание).
+            ScrollViewer.SetHorizontalScrollBarVisibility(m_rowsList, ScrollBarVisibility.Visible);
             ScrollViewer.SetCanContentScroll(m_rowsList, false);
             AutomationProperties.SetAutomationId(m_rowsList, "MemViewer.RowsList");
             AutomationProperties.SetName(m_rowsList, "memory rows");

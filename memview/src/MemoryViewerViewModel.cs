@@ -419,7 +419,9 @@ namespace WinDbgMemViewer
             ulong target = m_isX64 ? m_lastPrimaryValues[row] : (m_lastPrimaryValues[row] & 0xFFFFFFFFUL);
             int size = m_isX64 ? 8 : 4;
             ulong offset = (ulong)row * (ulong)size;
-            ulong newBase = target >= offset ? target - offset : 0;
+            // При переходе на адрес рядом с нулём вычитаем со сдвигом по разрядности:
+            // предшествующие строки показывают максимальные адреса, а не начинают страницу с 0.
+            ulong newBase = unchecked(target - offset);
             m_history.Push(new HistoryEntry(m_baseAddress, m_selectedRowIndex));
             m_baseAddress = m_isX64 ? newBase : (newBase & 0xFFFFFFFFUL);
             m_selectedRowIndex = row;
